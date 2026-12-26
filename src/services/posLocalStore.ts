@@ -967,6 +967,54 @@ export const eliminarEventoTurnoOfflinePos = async (event: PosOfflineShiftEvent)
   });
 };
 
+export const OFFLINE_CONTINGENCY_USER_ID = -1;
+
+/**
+ * Migra turnos y eventos pendientes creados con una cuenta offline de contingencia (-1)
+ * hacia el userId real cuando el cajero vuelve a iniciar sesion online.
+ */
+export const migrarDatosOfflineContingenciaPos = async (targetUserId: number): Promise<void> => {
+  if (!Number.isFinite(targetUserId) || targetUserId === OFFLINE_CONTINGENCY_USER_ID) return;
+  const database = await openDatabase();
+
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction([SHIFT_CACHE_STORE, OFFLINE_SHIFT_EVENT_STORE], 'readwrite');
+    const shiftStore = transaction.objectStore(SHIFT_CACHE_STORE);
+    const eventStore = transaction.objectStore(OFFLINE_SHIFT_EVENT_STORE);
+
+    const contingencyShiftReq = shiftStore.get(OFFLINE_CONTINGENCY_USER_ID);
+    contingencyShiftReq.onsuccess = () => {
+      const contingencyShift = contingencyShiftReq.result as StoredShiftState<unknown> | undefined;
+      if (contingencyShift) {
+        const targetShiftReq = shiftStore.get(targetUserId);
+        targetShiftReq.onsuccess = () => {
+          const existingTarget = targetShiftReq.result as StoredShiftState<{ is_open?: boolean } | null> | undefined;
+          if (!existingTarget?.shift) {
+            shiftStore.put({ ...contingencyShift, key: targetUserId });
+          }
+          shiftStore.delete(OFFLINE_CONTINGENCY_USER_ID);
+        };
+      }
+    };
+
+    const eventsReq = eventStore.getAll();
+    eventsReq.onsuccess = () => {
+      const allEvents = (eventsReq.result as StoredOfflineShiftEvent[]) || [];
+      for (const ev of allEvents) {
+        if (ev.user_id === OFFLINE_CONTINGENCY_USER_ID) {
+          const newKey = `${targetUserId}:${ev.shift_uuid}:${ev.event_type}`;
+          eventStore.put({ ...ev, user_id: targetUserId, key: newKey } satisfies StoredOfflineShiftEvent);
+          eventStore.delete(ev.key);
+        }
+      }
+    };
+
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error ?? new Error('No se pudieron migrar los datos offline de contingencia.'));
+    transaction.onabort = () => reject(transaction.error ?? new Error('Se canceló la migración de datos offline.'));
+  });
+};
+
 export const marcarErrorEventoTurnoOfflinePos = async (event: PosOfflineShiftEvent, error: string): Promise<void> => {
   const database = await openDatabase();
   await new Promise<void>((resolve, reject) => {

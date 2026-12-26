@@ -11,7 +11,15 @@ import { ErrorBoundary } from './ErrorBoundary';
 import { ClpInput } from './ClpInput';
 import { usePosDialogs } from './PosDialogs';
 import { printPosShiftClose } from '../services/posPrinter';
-import { cargarAccesoOfflinePos, cargarCatalogoPos, cargarTurnoDesdeCachePos, eliminarAnulacionOfflinePos, eliminarEventoTurnoOfflinePos, eliminarVentaOfflineDeColaPos, guardarAccesoOfflinePos, guardarAnulacionOfflinePos, guardarEventoYTurnoEnCacheOfflinePos, guardarTurnoEnCachePos, guardarVentaOfflineEnColaPos, listarAnulacionesOfflinePos, listarEventosTurnoOfflinePos, listarVentasOfflineEnColaPos, marcarErrorAnulacionOfflinePos, marcarErrorEventoTurnoOfflinePos, marcarErrorVentaOfflineEnColaPos, precargarCatalogoPos, type PosOfflineShiftEvent } from '../services/posLocalStore';
+import { cargarAccesoOfflinePos, cargarCatalogoPos, cargarTurnoDesdeCachePos, eliminarAnulacionOfflinePos, eliminarEventoTurnoOfflinePos, eliminarVentaOfflineDeColaPos, guardarAccesoOfflinePos, guardarAnulacionOfflinePos, guardarEventoYTurnoEnCacheOfflinePos, guardarTurnoEnCachePos, guardarVentaOfflineEnColaPos, listarAnulacionesOfflinePos, listarEventosTurnoOfflinePos, listarVentasOfflineEnColaPos, marcarErrorAnulacionOfflinePos, marcarErrorEventoTurnoOfflinePos, marcarErrorVentaOfflineEnColaPos, migrarDatosOfflineContingenciaPos, OFFLINE_CONTINGENCY_USER_ID, precargarCatalogoPos, type PosOfflineShiftEvent } from '../services/posLocalStore';
+
+const OFFLINE_CONTINGENCY_USERNAME = String(import.meta.env.VITE_OFFLINE_CONTINGENCY_USERNAME || '').trim();
+const OFFLINE_CONTINGENCY_PASSWORD = String(import.meta.env.VITE_OFFLINE_CONTINGENCY_PASSWORD || '').trim();
+const EMPTY_OFFLINE_SHIFT_STATE = {
+  shift: null,
+  another_shift_open: false,
+  next_order_number: 1,
+};
 
 interface PosUser {
   id: number;
@@ -393,6 +401,7 @@ export const PosPage = () => {
     try {
       await cargarTokenCsrf(true);
       const session = await solicitarApi<{ user: PosUser }>('/api/auth/session/');
+      await migrarDatosOfflineContingenciaPos(session.user.id).catch(() => undefined);
       await syncPendingOpenEvents(session.user.id);
       const cachedShift = await cargarTurnoDesdeCachePos<CashShift>(session.user.id);
       const queuedSales = cachedShift?.shift ? await listarVentasOfflineEnColaPos(cachedShift.shift.uuid) : [];
@@ -476,6 +485,7 @@ export const PosPage = () => {
         setUser(response.user);
         await guardarAccesoOfflinePos({ user: response.user }).catch(() => undefined);
         void precargarCatalogoPos().catch(() => undefined);
+        await migrarDatosOfflineContingenciaPos(response.user.id).catch(() => undefined);
         await syncPendingOpenEvents(response.user.id);
         const cachedShift = await cargarTurnoDesdeCachePos<CashShift>(response.user.id);
         const queuedSales = cachedShift?.shift ? await listarVentasOfflineEnColaPos(cachedShift.shift.uuid) : [];
@@ -524,7 +534,7 @@ export const PosPage = () => {
             }
             const cached = await cargarTurnoDesdeCachePos<CashShift>(record.user.id);
             if (cancelled) return;
-            await restoreOfflineSession(record.user, cached ?? undefined);
+            await restoreOfflineSession(record.user, cached ?? EMPTY_OFFLINE_SHIFT_STATE);
           } catch {
             setErrorMessage('No se pudo leer la sesión y los datos offline guardados en este equipo.');
           }
@@ -559,6 +569,7 @@ export const PosPage = () => {
       setOfflineMode(false);
       await guardarAccesoOfflinePos({ user: response.user });
       void precargarCatalogoPos().catch(() => undefined);
+      await migrarDatosOfflineContingenciaPos(response.user.id).catch(() => undefined);
       await syncPendingOpenEvents(response.user.id);
       const cachedShift = await cargarTurnoDesdeCachePos<CashShift>(response.user.id);
       const queuedSales = cachedShift?.shift ? await listarVentasOfflineEnColaPos(cachedShift.shift.uuid) : [];
@@ -596,14 +607,33 @@ export const PosPage = () => {
       if (apiUnavailable) {
         try {
           const record = await cargarAccesoOfflinePos();
-          if (record && record.user.username.trim().toLocaleLowerCase() === username.trim().toLocaleLowerCase()) {
-            await restoreOfflineSession(record.user);
+          const normalizedInput = username.trim().toLocaleLowerCase();
+          if (record && record.user.username.trim().toLocaleLowerCase() === normalizedInput) {
+            const cached = await cargarTurnoDesdeCachePos<CashShift>(record.user.id);
+            await restoreOfflineSession(record.user, cached ?? EMPTY_OFFLINE_SHIFT_STATE);
+            setPassword('');
+            return;
+          }
+          const matchesContingency =
+            Boolean(OFFLINE_CONTINGENCY_USERNAME && OFFLINE_CONTINGENCY_PASSWORD) &&
+            normalizedInput === OFFLINE_CONTINGENCY_USERNAME.toLocaleLowerCase() &&
+            password === OFFLINE_CONTINGENCY_PASSWORD;
+          if (matchesContingency) {
+            const contingencyUser: PosUser = {
+              id: OFFLINE_CONTINGENCY_USER_ID,
+              username: OFFLINE_CONTINGENCY_USERNAME,
+              can_operate_pos: true,
+            };
+            const cached = await cargarTurnoDesdeCachePos<CashShift>(OFFLINE_CONTINGENCY_USER_ID);
+            await restoreOfflineSession(contingencyUser, cached ?? EMPTY_OFFLINE_SHIFT_STATE);
             setPassword('');
             return;
           }
           setErrorMessage(record
             ? `No hay conexión. Este equipo tiene guardada la cuenta «${record.user.username}» para trabajar offline.`
-            : 'No hay conexión y este equipo no tiene una cuenta offline guardada. Se necesita iniciar sesión online una vez en este equipo.');
+            : OFFLINE_CONTINGENCY_USERNAME
+              ? 'No hay conexión. Verifica tu usuario y clave de contingencia para entrar en modo offline.'
+              : 'No hay conexión y este equipo no tiene una cuenta offline guardada. Se necesita iniciar sesión online una vez en este equipo.');
         } catch (offlineError) {
           setErrorMessage(offlineError instanceof Error ? offlineError.message : 'No se pudo abrir el POS offline.');
         }
