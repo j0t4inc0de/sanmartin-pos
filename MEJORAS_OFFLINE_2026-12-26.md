@@ -55,3 +55,11 @@ Este documento detalla la checklist de mejoras a implementar en `sanmartin-pos` 
 - [ ] **Monitoreo externo gratuito (UptimeRobot o Cloudflare Cron Worker)**
   - **Para qué es:** verificar cada 5 minutos `https://sangucheriasanmartin.cl/api/auth/csrf/` y enviar alerta inmediata (correo/Telegram/WhatsApp) si el servidor deja de responder.
   - **Por qué:** permite enterarse de cualquier caída de `jota-server` antes de que el cliente lo reporte.
+
+---
+
+## 4. Cierre y QA obligatorio
+
+- [ ] **Revisar todos los puntos con un agente QA uno por uno** antes de dar por terminado el trabajo.
+- [ ] **Renombrar este archivo** agregando el prefijo `ECHO-{FECHA:HORA}` (por ejemplo: `ECHO-2026-12-27_03-15_MEJORAS_OFFLINE.md`) una vez que todos los puntos hayan sido implementados y aprobados por QA.
+
