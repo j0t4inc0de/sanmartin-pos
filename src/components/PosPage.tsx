@@ -529,7 +529,6 @@ export const PosPage = () => {
             const record = await cargarAccesoOfflinePos();
             if (cancelled) return;
             if (!record) {
-              setErrorMessage('Conéctate e inicia sesión una vez para habilitar el trabajo offline en este equipo.');
               return;
             }
             const cached = await cargarTurnoDesdeCachePos<CashShift>(record.user.id);
@@ -942,7 +941,7 @@ export const PosPage = () => {
                 Iniciar sesión
               </h2>
               <p className="mt-1 text-sm text-gray-400">
-                Con conexión, usa tu contraseña. Si el servidor no responde, se abrirá la cuenta guardada en este equipo.
+                Ingresa tu usuario y contraseña para operar el punto de venta.
               </p>
             </div>
 
@@ -1054,12 +1053,6 @@ export const PosPage = () => {
                     <Printer aria-hidden="true" />
                     <span>Impresora</span>
                   </button>
-
-                  {offlineMode && activeWorkspace === 'catalog' && (
-                    <span className="hidden xl:inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-200 ml-1">
-                      Solo lectura offline
-                    </span>
-                  )}
                 </nav>
               </div>
 
@@ -1195,8 +1188,7 @@ export const PosPage = () => {
               </div>
             )}
 
-            {offlineMode && !shift && <div role="status" className="rounded-2xl border border-amber-500/25 bg-amber-950/20 p-5 text-sm text-amber-100">No hay un turno guardado. Puedes abrir un turno localmente mientras no haya otro evento de caja pendiente.</div>}
-            {pendingShiftEvents.length > 0 && (
+            {!offlineMode && pendingShiftEvents.some((event) => Boolean(event.sync_error)) && (
               <div
                 role="status"
                 className="flex flex-col gap-3 rounded-2xl border border-amber-500/25 bg-amber-950/20 p-4 text-sm text-amber-100 sm:flex-row sm:items-center sm:justify-between"
@@ -1209,25 +1201,19 @@ export const PosPage = () => {
                       : 'eventos de turno pendientes'}.
                   </p>
                   <p className="mt-1 text-xs text-amber-100/75">
-                    {pendingShiftEvents.some((event) => event.event_type === 'OPEN')
-                      ? 'La apertura se enviará al reconectar.'
-                      : 'El cierre se enviará después de sincronizar todas las ventas de este turno.'}
-                    {pendingShiftEvents.find((event) => event.sync_error)?.sync_error &&
-                      ` ${pendingShiftEvents.find((event) => event.sync_error)?.sync_error}`}
+                    {pendingShiftEvents.find((event) => event.sync_error)?.sync_error}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  {!offlineMode && (
-                    <button
-                      type="button"
-                      onClick={() => void handleRetryPendingShiftEvents()}
-                      disabled={isSubmitting}
-                      className="inline-flex items-center gap-1.5 shrink-0 rounded-lg border border-amber-200/30 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-100 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${isSubmitting ? 'animate-spin' : ''}`} />
-                      Sincronizar ahora
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleRetryPendingShiftEvents()}
+                    disabled={isSubmitting}
+                    className="inline-flex items-center gap-1.5 shrink-0 rounded-lg border border-amber-200/30 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-100 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${isSubmitting ? 'animate-spin' : ''}`} />
+                    Sincronizar ahora
+                  </button>
                   {pendingShiftEvents.find((e) => e.event_type === 'OPEN') && (
                     <button
                       type="button"
@@ -1251,7 +1237,7 @@ export const PosPage = () => {
                 <header className="flex items-start justify-between gap-4 lg:col-span-2">
                   <div>
                     <p className="text-xs font-bold uppercase tracking-wider text-emerald-300">
-                      {offlineMode ? 'Turno local' : 'Turno abierto'}
+                      Turno abierto
                     </p>
                     <h2 id="pos-active-shift-title" className="mt-1 font-heading text-2xl font-bold text-white">
                       Caja activa
@@ -1310,12 +1296,11 @@ export const PosPage = () => {
                 >
                   Cerrar turno
                 </button>
-                {offlineMode && <p className="rounded-xl border border-white/10 bg-[#0D0D0D] p-3 text-xs text-gray-400 lg:col-span-2">El cierre quedará pendiente y se enviará después de sincronizar las ventas y anulaciones del turno.</p>}
                 {hasPendingPayment && <p role="alert" className="rounded-xl border border-amber-400/20 bg-amber-500/[0.07] p-3 text-xs leading-relaxed text-amber-200 lg:col-span-2">Hay una cotización o pago pendiente; resuélvelo antes de cerrar el turno.</p>}
               </aside>
               </div>
             ) : shift && offlineMode ? (
-              <div role="status" className="rounded-2xl border border-amber-500/25 bg-amber-950/20 p-5 text-sm text-amber-100">Este turno ya quedó cerrado en el equipo. Espera a que se sincronice para abrir otro.</div>
+              <div className="rounded-2xl border border-white/10 bg-[#171717] p-5 text-sm text-gray-300">Turno cerrado.</div>
             ) : anotherShiftOpen ? (
               <div className="rounded-2xl border border-amber-500/30 bg-amber-950/20 p-6">
                 <h2 className="font-heading text-xl font-bold text-white">Hay otro turno abierto</h2>
@@ -1371,10 +1356,10 @@ export const PosPage = () => {
               >
                 <div>
                   <p className="text-xs font-bold uppercase tracking-wider text-[#FACC15]">
-                    {offlineMode ? 'Apertura offline' : 'Caja cerrada'}
+                    Caja cerrada
                   </p>
                   <h2 className="mt-1 font-heading text-2xl font-bold text-white">
-                    {offlineMode ? 'Abrir turno en este equipo' : 'Abrir turno'}
+                    Abrir turno
                   </h2>
                 </div>
 
@@ -1406,7 +1391,7 @@ export const PosPage = () => {
                   className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#DC2626] to-[#B91C1C] px-4 py-3 font-bold text-white transition hover:brightness-110 disabled:cursor-wait disabled:opacity-60"
                 >
                   <CircleDollarSign className="h-5 w-5" />
-                  {isSubmitting ? 'Abriendo…' : offlineMode ? 'Abrir turno offline' : 'Abrir turno'}
+                  {isSubmitting ? 'Abriendo…' : 'Abrir turno'}
                 </button>
               </form>
             )}

@@ -179,7 +179,7 @@ export function PosReports({ offlineMode, onClose }: { offlineMode: boolean; onC
       {report && <span className="pos-report-period-label">Período: {period === 'week' ? report.selected.replace('..', ' – ') : report.selected} · America/Santiago</span>}
     </div>
 
-    {offlineMode && <Alert severity="warning" className="my-3">Los reportes necesitan conexión al servidor. Las ventas locales se incluirán automáticamente al sincronizar.</Alert>}
+    {offlineMode && <div className="pos-report-state">No hay reportes disponibles en este momento.</div>}
     {!offlineMode && loading && <div className="pos-report-state" role="status">Cargando resumen de ventas…</div>}
     {!offlineMode && error && (
       <Alert

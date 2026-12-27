@@ -203,7 +203,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
       try {
         const stored = await cargarCatalogoPos();
         applyStoredCatalog(stored);
-        setMessage('Sin conexión con el servidor. Se cargó la copia local del catálogo.');
       } catch {
         setError(cause instanceof Error ? cause.message : 'No se pudo cargar el catálogo para editar.');
       }
@@ -226,10 +225,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
 
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (offlineMode) {
-      setError('Modo solo lectura sin conexión. Para modificar precios o agregar productos, debes reconectar con el servidor.');
-      return;
-    }
+    if (offlineMode) return;
     if (section === 'products' && (productForm.price === '' || !Number.isSafeInteger(productForm.price) || productForm.price < 0)) {
       setError('Ingresa un precio válido en pesos chilenos.');
       return;
@@ -418,7 +414,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
             <p className="pos-catalog-eyebrow text-xs font-extrabold uppercase tracking-widest text-[#FACC15]">Administración del POS</p>
             <h2 id="pos-catalog-title" className="mt-1 font-heading text-2xl font-bold tracking-tight">Catálogo y menú</h2>
             <p className="pos-workspace-desc mt-1.5 text-sm">
-              {offlineMode ? 'Modo consulta (sin conexión). Los cambios requieren conexión con el servidor.' : 'Los cambios se guardan en el servidor y se reflejan en el POS y la carta pública.'}
+              Los cambios se guardan en el servidor y se reflejan en el POS y la carta pública.
             </p>
           </div>
           <button
@@ -444,12 +440,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
           message={error}
           onClose={() => setError('')}
         />
-
-        {offlineMode && (
-          <div className="pos-catalog-offline" role="status">
-            <strong>Modo consulta (sin conexión).</strong> Puedes revisar el catálogo completo, precios e ingredientes. Para modificar precios o agregar productos, debes reconectar con el servidor.
-          </div>
-        )}
 
         <div className="pos-catalog-tabs" role="tablist" aria-label="Secciones del catálogo">
           <button type="button" role="tab" aria-selected={section === 'products'} className={section === 'products' ? 'is-active' : ''} onClick={() => selectSection('products')}>
@@ -592,13 +582,9 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
               <div>
                 <p>{sectionTitle}</p>
                 <h3>
-                  {offlineMode
-                    ? (section === 'products' ? productForm.id : section === 'categories' ? categoryForm.id : modifierForm.id)
-                      ? 'Detalle del registro (solo lectura)'
-                      : `Consulta de ${sectionSingular}`
-                    : (section === 'products' ? productForm.id : section === 'categories' ? categoryForm.id : modifierForm.id)
-                      ? 'Editar registro'
-                      : `Agregar ${sectionSingular}`}
+                  {(section === 'products' ? productForm.id : section === 'categories' ? categoryForm.id : modifierForm.id)
+                    ? 'Editar registro'
+                    : `Agregar ${sectionSingular}`}
                 </h3>
               </div>
               <div className="pos-catalog-editor-actions">
@@ -633,18 +619,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                 </button>
               </div>
             </div>
-
-            {offlineMode && (
-              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-200 mb-4" role="status">
-                <div className="font-semibold flex items-center gap-2">
-                  <span className="inline-block w-2 h-2 rounded-full bg-amber-400"></span>
-                  Modo solo lectura sin conexión
-                </div>
-                <p className="text-xs text-amber-300/80 mt-1">
-                  Para modificar precios o agregar productos, debes reconectar con el servidor.
-                </p>
-              </div>
-            )}
 
             {error && <div className="pos-catalog-error" role="alert">{error}</div>}
             {message && <div className="pos-catalog-success" role="status"><Check aria-hidden="true" />{message}</div>}
@@ -804,7 +778,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                   type="submit"
                   disabled={saving || loading || offlineMode || categories.length === 0}
                 >
-                  {offlineMode ? 'Modo solo lectura sin conexión' : saving ? 'Guardando…' : 'Guardar producto'}
+                  {saving ? 'Guardando…' : 'Guardar producto'}
                 </button>
               </form>
             )}
@@ -849,7 +823,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                   type="submit"
                   disabled={saving || loading || offlineMode}
                 >
-                  {offlineMode ? 'Modo solo lectura sin conexión' : saving ? 'Guardando…' : 'Guardar categoría'}
+                  {saving ? 'Guardando…' : 'Guardar categoría'}
                 </button>
               </form>
             )}
@@ -925,7 +899,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                     type="submit"
                     disabled={saving || loading || offlineMode}
                   >
-                    {offlineMode ? 'Modo solo lectura sin conexión' : saving ? 'Guardando…' : 'Guardar modificador'}
+                    {saving ? 'Guardando…' : 'Guardar modificador'}
                   </button>
                 </form>
               </>
