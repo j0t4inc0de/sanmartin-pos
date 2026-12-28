@@ -1,6 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest import skipUnless
+import os
+from time import perf_counter
+from collections import Counter
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
@@ -112,3 +115,32 @@ class PostgresConcurrencyTests(TransactionTestCase):
 
         self.assertCountEqual(statuses, [201, 409])
         self.assertEqual(Order.objects.filter(cash_shift=shift, shift_order_number=1).count(), 1)
+
+    @skipUnless(os.environ.get('SANMARTIN_QA_LOAD') == '1', 'Carga bajo demanda')
+    def test_carga_ventas_y_reintentos(self):
+        shift = CashShift.objects.create(user=self.operator, opened_at=timezone.now(), initial_cash=0)
+        orders = [self._offline_payload(shift, number=n) for n in range(1, 301)]
+        def batch(payloads):
+            connections.close_all()
+            try:
+                client = APIClient()
+                client.force_authenticate(user=User.objects.get(pk=self.operator.pk))
+                results = []
+                for payload in payloads:
+                    start = perf_counter()
+                    response = client.post('/api/orders/sync/', payload, format='json')
+                    results.append((response.status_code, perf_counter() - start))
+                return results
+            finally:
+                connections.close_all()
+
+        requests = orders + orders[::-1]
+        start = perf_counter()
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            results = [pair for part in executor.map(batch, [requests[i::6] for i in range(6)]) for pair in part]
+        durations = sorted(t for _, t in results)
+        statuses = Counter(code for code, _ in results)
+        print(f'QA 6 workers {statuses} elapsed={perf_counter()-start:.2f}s p95={durations[569]*1000:.1f}ms max={durations[-1]*1000:.1f}ms', flush=True)
+        self.assertEqual(statuses, {201: 300, 200: 300})
+        stored = list(Order.objects.filter(cash_shift=shift).values_list('shift_order_number','total_amount'))
+        self.assertEqual(sorted(stored), [(i,5000) for i in range(1,301)])

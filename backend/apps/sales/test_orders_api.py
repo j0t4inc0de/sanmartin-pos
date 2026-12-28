@@ -138,6 +138,30 @@ class OrderApiTests(APITestCase):
     def sync_offline(self, payload):
         return self.client.post("/api/orders/sync/", payload, format="json")
 
+    def test_aislamiento_entre_operadores_y_sesion_revocada(self):
+        payload = self.payload_sync_offline()
+        self.assertEqual(self.sync_offline(payload).status_code, 201)
+        other = User.objects.create_user(username="otro_operador")
+        other.user_permissions.add(Permission.objects.get(
+            content_type__app_label="sales", codename="can_operate_pos"))
+        self.client.force_authenticate(user=other)
+        self.assertEqual(self.client.get("/api/orders/").data["orders"], [])
+        self.assertEqual(self.client.get(f"/api/shifts/{self.shift.uuid}/").status_code, 404)
+        self.assertEqual(self.sync_offline(payload).status_code, 404)
+        self.assertEqual(self.client.post(f"/api/orders/{payload['uuid']}/cancel/",
+                                          {"reason": "Prueba aislamiento"}, format="json").status_code, 404)
+        self.assertEqual(self.client.post(f"/api/shifts/{self.shift.uuid}/close/",
+            {"closed_at": timezone.now().isoformat(), "counted_cash": 0}, format="json").status_code, 404)
+        other.user_permissions.clear()
+        self.client.force_authenticate(user=User.objects.get(pk=other.pk))
+        for route in ("orders/", "shifts/current/", "pos/catalog/manage/products/",
+                      "pos/catalog/manage/modifiers/", "pos/catalog/manage/categories/"):
+            self.assertEqual(self.client.get("/api/" + route).status_code, 403)
+        self.assertEqual(self.sync_offline(payload).status_code, 403)
+        self.assertEqual(Order.objects.get().status, Order.Status.COMPLETADA)
+        self.shift.refresh_from_db()
+        self.assertTrue(self.shift.is_open)
+
     def test_sync_offline_preserva_snapshots_calcula_total_y_marca_revision(self):
         self.product.price = 5500
         self.product.save(update_fields=["price", "updated_at"])
