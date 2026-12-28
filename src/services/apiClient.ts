@@ -49,6 +49,7 @@ export const cargarTokenCsrf = async (actualizar = false): Promise<string> => {
 interface ApiRequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   body?: unknown;
+  idempotencyKey?: string;
 }
 
 export const solicitarApi = async <T>(
@@ -57,6 +58,7 @@ export const solicitarApi = async <T>(
 ): Promise<T> => {
   const method = options.method ?? 'GET';
   const headers = new Headers({ Accept: 'application/json' });
+  if (options.idempotencyKey) headers.set('Idempotency-Key', options.idempotencyKey);
   let body: BodyInit | undefined;
 
   if (options.body !== undefined) {

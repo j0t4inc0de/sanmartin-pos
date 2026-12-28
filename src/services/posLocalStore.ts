@@ -234,7 +234,7 @@ interface StoredOfflineOrder extends PosOfflineOrder {}
 interface StoredOfflineShiftEvent extends PosOfflineShiftEvent {}
 
 const DATABASE_NAME = 'san-martin-pos';
-const DATABASE_VERSION = 8;
+const DATABASE_VERSION = 9;
 const CATALOG_STORE = 'pos_catalog';
 const DRAFT_STORE = 'pos_sale_drafts';
 const PAYMENT_DRAFT_STORE = 'pos_pending_payments';
@@ -247,7 +247,7 @@ const PRINT_JOB_STORE = 'pos_print_jobs';
 
 let databasePromise: Promise<IDBDatabase> | null = null;
 
-const openDatabase = (): Promise<IDBDatabase> => {
+export const openDatabase = (): Promise<IDBDatabase> => {
   if (typeof indexedDB === 'undefined') {
     return Promise.reject(new Error('Este navegador no permite almacenamiento local IndexedDB.'));
   }
@@ -258,6 +258,12 @@ const openDatabase = (): Promise<IDBDatabase> => {
 
       request.onupgradeneeded = () => {
         const database = request.result;
+        if (!database.objectStoreNames.contains('pos_catalog_mutations')) {
+          database.createObjectStore('pos_catalog_mutations', { keyPath: 'sequence', autoIncrement: true });
+        }
+        if (!database.objectStoreNames.contains('pos_catalog_id_map')) {
+          database.createObjectStore('pos_catalog_id_map', { keyPath: 'key' });
+        }
         if (!database.objectStoreNames.contains(CATALOG_STORE)) {
           database.createObjectStore(CATALOG_STORE, { keyPath: 'key' });
         }
@@ -359,19 +365,36 @@ export const guardarCatalogoPos = async (catalog: PosCatalog, serverSynced = tru
     server_synced: serverSynced,
   };
 
-  try {
-    localStorage.setItem('san-martin-pos:catalog-cache', JSON.stringify(record));
-  } catch {}
-
   const database = await openDatabase();
 
-  await new Promise<void>((resolve, reject) => {
-    const transaction = database.transaction(CATALOG_STORE, 'readwrite');
-    transaction.objectStore(CATALOG_STORE).put(record);
-    transaction.oncomplete = () => resolve();
+  const saved = await new Promise<boolean>((resolve, reject) => {
+    const transaction = database.transaction([CATALOG_STORE, 'pos_catalog_mutations'], 'readwrite');
+    let written = false;
+    const writeRecord = () => { transaction.objectStore(CATALOG_STORE).put(record); written = true; };
+    if (serverSynced) {
+      const count = transaction.objectStore('pos_catalog_mutations').count();
+      count.onsuccess = () => { if (!count.result) writeRecord(); };
+    } else writeRecord();
+    transaction.oncomplete = () => resolve(written);
     transaction.onerror = () => reject(transaction.error ?? new Error('No se pudo guardar el catálogo local.'));
     transaction.onabort = () => reject(transaction.error ?? new Error('Se canceló el guardado del catálogo local.'));
   });
+  if (!saved) return;
+  try { localStorage.setItem('san-martin-pos:catalog-cache', JSON.stringify(record)); } catch {}
+  if (serverSynced && typeof navigator !== 'undefined' && navigator.onLine && 'caches' in globalThis) {
+    // Guardar fotos del catálogo autenticado mientras el servidor está disponible.
+    void (async () => {
+      const cache = await caches.open('sanmartin-pos-catalog-images');
+      const urls = [...new Set(cleanCatalog.products.map(product => product.image_url).filter(Boolean))];
+      for (const url of urls) {
+        try {
+          const target = new URL(url, location.origin);
+          if (target.origin !== location.origin || !['/media/', '/productos/'].some(prefix => target.pathname.startsWith(prefix))) continue;
+          if (!await cache.match(target.href)) await cache.add(target.href);
+        } catch { /* Una foto no disponible no bloquea el catálogo. */ }
+      }
+    })().catch(() => undefined);
+  }
 };
 
 export const cargarCatalogoPos = async (): Promise<StoredCatalog> => {
@@ -401,7 +424,7 @@ export const cargarCatalogoPos = async (): Promise<StoredCatalog> => {
   const base = obtenerCatalogoBasePos();
 
   // If no stored catalog or it has empty categories/products, initialize with base catalog
-  if (!stored || !stored.catalog || !stored.catalog.products?.length || !stored.catalog.categories?.length) {
+  if (!stored || !stored.catalog || !Array.isArray(stored.catalog.products) || !Array.isArray(stored.catalog.categories)) {
     const initialStored: StoredCatalog = {
       key: 'current',
       catalog: base,
@@ -413,6 +436,17 @@ export const cargarCatalogoPos = async (): Promise<StoredCatalog> => {
     } catch {}
     return initialStored;
   }
+
+  // Los cambios pendientes son la fuente local de verdad, incluso si se vació la carta.
+  try {
+    const db = await openDatabase();
+    const pending = await new Promise<number>((resolve, reject) => {
+      const request = db.transaction('pos_catalog_mutations').objectStore('pos_catalog_mutations').count();
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    if (pending) return stored;
+  } catch { /* Mantener el respaldo disponible si IndexedDB no está accesible. */ }
 
   // Enrich any products missing ingredients/description from base catalog
   const baseProductBySlug = new Map(base.products.map(p => [p.slug, p]));
@@ -446,7 +480,7 @@ export const cargarCatalogoPos = async (): Promise<StoredCatalog> => {
   if (modifiers.length !== rawModifiers.length) {
     needsSave = true;
   }
-  if (!modifiers || modifiers.length === 0) {
+  if ((!modifiers || modifiers.length === 0) && !stored.server_synced) {
     modifiers = base.modifiers;
     needsSave = true;
   }
@@ -536,27 +570,26 @@ export const asegurarModificadoresEnServidor = async (
 };
 
 export const precargarCatalogoPos = async (): Promise<PosCatalog> => {
+  const db = await openDatabase();
+  const pending = await new Promise<number>((resolve, reject) => {
+    const request = db.transaction('pos_catalog_mutations').objectStore('pos_catalog_mutations').count();
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  if (pending) return (await cargarCatalogoPos()).catalog;
   try {
     const [nextCategories, nextProducts, nextModifiers] = await Promise.all([
       solicitarApi<PosCatalogCategory[]>('/api/pos/catalog/manage/categories/'),
       solicitarApi<PosCatalogProduct[]>('/api/pos/catalog/manage/products/'),
       solicitarApi<PosCatalogModifier[]>('/api/pos/catalog/manage/modifiers/'),
     ]);
-    const base = obtenerCatalogoBasePos();
-    let finalModifiers = (nextModifiers && nextModifiers.length > 0) ? nextModifiers : base.modifiers;
-    if (!nextModifiers || nextModifiers.length === 0) {
-      try {
-        const seeded = await asegurarModificadoresEnServidor(nextModifiers);
-        if (seeded && seeded.length > 0) finalModifiers = seeded;
-      } catch {}
-    }
     const catalog: PosCatalog = {
       generated_at: new Date().toISOString(),
       categories: nextCategories,
       products: nextProducts,
-      modifiers: (nextModifiers && nextModifiers.length > 0) ? nextModifiers : base.modifiers,
+      modifiers: nextModifiers ?? [],
     };
-    catalog.modifiers = deduplicarModificadores(finalModifiers);
+    catalog.modifiers = deduplicarModificadores(catalog.modifiers);
     await guardarCatalogoPos(catalog);
     return catalog;
   } catch {
@@ -687,6 +720,16 @@ export const guardarAccesoOfflinePos = async (
     transaction.onabort = () => reject(transaction.error ?? new Error('Se canceló el guardado del acceso offline.'));
   });
 };
+
+export async function cerrarAccesoOfflinePos() {
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(OFFLINE_ACCESS_STORE, 'readwrite');
+    tx.objectStore(OFFLINE_ACCESS_STORE).delete('current');
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+  });
+}
 
 export const cargarAccesoOfflinePos = async (): Promise<PosOfflineAccessRecord | null> => {
   const database = await openDatabase();
@@ -984,13 +1027,17 @@ export const migrarDatosOfflineContingenciaPos = async (targetUserId: number): P
 
     const contingencyShiftReq = shiftStore.get(OFFLINE_CONTINGENCY_USER_ID);
     contingencyShiftReq.onsuccess = () => {
-      const contingencyShift = contingencyShiftReq.result as StoredShiftState<unknown> | undefined;
+      const contingencyShift = contingencyShiftReq.result as StoredShiftState<{ uuid?: string; is_open?: boolean }> | undefined;
       if (contingencyShift) {
         const targetShiftReq = shiftStore.get(targetUserId);
         targetShiftReq.onsuccess = () => {
           const existingTarget = targetShiftReq.result as StoredShiftState<{ is_open?: boolean } | null> | undefined;
-          if (!existingTarget?.shift) {
+          if (!existingTarget?.shift || !existingTarget.shift.is_open) {
             shiftStore.put({ ...contingencyShift, key: targetUserId });
+          } else if ((contingencyShift.shift as { uuid?: string } | null)?.uuid !== (existingTarget.shift as { uuid?: string }).uuid) {
+            // Evitar descartar silenciosamente un turno abierto de otra cuenta.
+            transaction.abort();
+            return;
           }
           shiftStore.delete(OFFLINE_CONTINGENCY_USER_ID);
         };

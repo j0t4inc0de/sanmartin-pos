@@ -8,6 +8,8 @@ pnpm-debug.log*
 lerna-debug.log*
 .wrangler
 node_modules
+.qa-runtime/
+.qa-tools/
 dist
 dist-ssr
 *.local

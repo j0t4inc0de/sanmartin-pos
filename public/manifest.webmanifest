@@ -1,0 +1,10 @@
+{
+  "name": "San Martín POS",
+  "short_name": "San Martín POS",
+  "start_url": "/pos",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0D0D0D",
+  "theme_color": "#0D0D0D",
+  "icons": [{ "src": "/logo-sanmartin.png", "sizes": "any", "type": "image/png", "purpose": "any" }]
+}

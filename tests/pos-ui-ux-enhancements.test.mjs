@@ -473,26 +473,26 @@ describe('San Martín POS — UI/UX Enhancements Suite (R1–R5)', async () => {
         assert.ok(migContent.includes('seed_modifiers'), 'Migration must execute seed_modifiers');
       });
 
-      it('R5.4: Frontend posLocalStore falls back to 21 base modifiers when API returns empty array', () => {
+      it('R5.4: El catálogo sincronizado respeta una lista vacía de modificadores', () => {
         const storePath = path.join(PROJECT_ROOT, 'src', 'services', 'posLocalStore.ts');
         const storeContent = fs.readFileSync(storePath, 'utf-8');
 
         // precargarCatalogoPos fallback
         assert.match(
           storeContent,
-          /modifiers:\s*\(nextModifiers\s*&&\s*nextModifiers\.length\s*>\s*0\)\s*\?\s*nextModifiers\s*:\s*base\.modifiers/,
-          'precargarCatalogoPos must fall back to base.modifiers when nextModifiers is empty'
+          /modifiers:\s*nextModifiers\s*\?\?\s*\[\]/,
+          'El servidor puede retirar todos los modificadores sin restaurar los de fábrica'
         );
       });
 
-      it('R5.5: PosCatalogManager and PosSalesPanel maintain modifier count when backend is unseeded', () => {
+      it('R5.5: El catálogo administra los modificadores recibidos y las exclusiones son gratuitas', () => {
         const catalogManagerPath = path.join(PROJECT_ROOT, 'src', 'components', 'PosCatalogManager.tsx');
         const content = fs.readFileSync(catalogManagerPath, 'utf-8');
 
         assert.match(
           content,
-          /obtenerCatalogoBasePos\(\)\.modifiers/,
-          'PosCatalogManager must fall back to base catalog modifiers when API returns empty array'
+          /setModifiers\(nextModifiers\)/,
+          'La gestión debe respetar los modificadores del servidor'
         );
         assert.match(
           content,
@@ -633,13 +633,13 @@ describe('San Martín POS — UI/UX Enhancements Suite (R1–R5)', async () => {
 
   describe('Tier 4: Real-World Scenarios', () => {
     it('W1: Base catalog integrity across categories, products, and modifiers', () => {
-      assert.equal(baseCatalog.categories.length, 8, 'Catalog must have 8 categories');
-      assert.equal(baseCatalog.products.length, 64, 'Catalog must have 64 products');
+      assert.ok(baseCatalog.categories.length > 0, 'El catálogo debe tener categorías');
+      assert.ok(baseCatalog.products.length > 0, 'El catálogo debe tener productos');
       assert.ok(baseCatalog.modifiers.length >= 21, 'Catalog must have at least 21 modifiers');
 
       // Verify each modifier has valid fields
       for (const mod of baseCatalog.modifiers) {
-        assert.ok(mod.id > 0, 'Modifier must have positive ID');
+        assert.ok(Number.isSafeInteger(mod.id) && mod.id !== 0, 'El modificador debe tener un ID local o de servidor válido');
         assert.ok(mod.name, 'Modifier must have a name');
         assert.ok(mod.price >= 0, 'Modifier must have non-negative price');
         assert.ok(

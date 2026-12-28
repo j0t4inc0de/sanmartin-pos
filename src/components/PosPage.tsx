@@ -10,11 +10,24 @@ import { PosReports } from './PosReports';
 import { ErrorBoundary } from './ErrorBoundary';
 import { ClpInput } from './ClpInput';
 import { usePosDialogs } from './PosDialogs';
+import { sincronizarOperacionesOffline } from '../services/posOfflineSync';
+import { descargarRespaldoOffline } from '../services/posOfflineBackup';
+import { cambiosCatalogoPendientes } from '../services/posOfflineCatalog';
 import { printPosShiftClose } from '../services/posPrinter';
-import { cargarAccesoOfflinePos, cargarCatalogoPos, cargarTurnoDesdeCachePos, eliminarAnulacionOfflinePos, eliminarEventoTurnoOfflinePos, eliminarVentaOfflineDeColaPos, guardarAccesoOfflinePos, guardarAnulacionOfflinePos, guardarEventoYTurnoEnCacheOfflinePos, guardarTurnoEnCachePos, guardarVentaOfflineEnColaPos, listarAnulacionesOfflinePos, listarEventosTurnoOfflinePos, listarVentasOfflineEnColaPos, marcarErrorAnulacionOfflinePos, marcarErrorEventoTurnoOfflinePos, marcarErrorVentaOfflineEnColaPos, migrarDatosOfflineContingenciaPos, OFFLINE_CONTINGENCY_USER_ID, precargarCatalogoPos, type PosOfflineShiftEvent } from '../services/posLocalStore';
+import { cerrarAccesoOfflinePos, cargarAccesoOfflinePos, cargarCatalogoPos, cargarTurnoDesdeCachePos, eliminarAnulacionOfflinePos, eliminarEventoTurnoOfflinePos, eliminarVentaOfflineDeColaPos, guardarAccesoOfflinePos, guardarAnulacionOfflinePos, guardarEventoYTurnoEnCacheOfflinePos, guardarTurnoEnCachePos, guardarVentaOfflineEnColaPos, listarAnulacionesOfflinePos, listarEventosTurnoOfflinePos, listarVentasOfflineEnColaPos, marcarErrorAnulacionOfflinePos, marcarErrorEventoTurnoOfflinePos, marcarErrorVentaOfflineEnColaPos, migrarDatosOfflineContingenciaPos, OFFLINE_CONTINGENCY_USER_ID, precargarCatalogoPos, type PosOfflineShiftEvent } from '../services/posLocalStore';
 
-const OFFLINE_CONTINGENCY_USERNAME = String(import.meta.env.VITE_OFFLINE_CONTINGENCY_USERNAME || '').trim();
-const OFFLINE_CONTINGENCY_PASSWORD = String(import.meta.env.VITE_OFFLINE_CONTINGENCY_PASSWORD || '').trim();
+const OFFLINE_CONTINGENCY_USERNAME = String(import.meta.env.POS_OFFLINE_ACCOUNT || '').trim();
+async function verificarContingencia(password: string) {
+  const expected = import.meta.env.POS_OFFLINE_VERIFIER;
+  if (!expected || !password || !globalThis.crypto?.subtle) return false;
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({
+    name: 'PBKDF2', hash: 'SHA-256', iterations: 600000,
+    salt: encoder.encode('sanmartin-pos:v1:' + OFFLINE_CONTINGENCY_USERNAME),
+  }, key, 256);
+  return Array.from(new Uint8Array(bits), byte => byte.toString(16).padStart(2, '0')).join('') === expected;
+}
 const EMPTY_OFFLINE_SHIFT_STATE = {
   shift: null,
   another_shift_open: false,
@@ -122,6 +135,10 @@ export const PosPage = () => {
   const [activeWorkspace, setActiveWorkspace] = useState<'sales' | 'catalog' | 'reports' | 'devices'>('sales');
   const [hasQueuedOfflineSales, setHasQueuedOfflineSales] = useState(false);
   const [pendingShiftEvents, setPendingShiftEvents] = useState<PosOfflineShiftEvent[]>([]);
+  const [reconnectPassword, setReconnectPassword] = useState('');
+  const [reconnectUsername, setReconnectUsername] = useState('');
+  const [reconnectUsernameKnown, setReconnectUsernameKnown] = useState(false);
+  const [showReconnect, setShowReconnect] = useState(false);
 
   useEffect(() => {
     const updateClock = () => setChileClock(formatChileClock(new Date()));
@@ -145,7 +162,7 @@ export const PosPage = () => {
   ) => {
     const cached = knownState ?? await cargarTurnoDesdeCachePos<CashShift>(offlineUser.id);
     if (!cached) throw new Error('Este equipo no tiene un estado de caja guardado para trabajar sin conexión.');
-    await guardarAccesoOfflinePos({ user: offlineUser }).catch(() => undefined);
+    if (offlineUser.id !== OFFLINE_CONTINGENCY_USER_ID) await guardarAccesoOfflinePos({ user: offlineUser }).catch(() => undefined);
     await guardarTurnoEnCachePos(offlineUser.id, cached);
     setUser(offlineUser);
     setShift(cached.shift);
@@ -345,7 +362,7 @@ export const PosPage = () => {
   };
 
   const handleSaleSaved = async (offlineNextOrderNumber?: number, offlineCancellation?: { payment_method: string | null; total_amount: number }) => {
-    if (offlineMode && (offlineNextOrderNumber || offlineCancellation)) {
+    if ((offlineMode && offlineCancellation) || (offlineNextOrderNumber && (offlineMode || (await listarVentasOfflineEnColaPos(shift?.uuid)).length > 0))) {
       if (offlineNextOrderNumber) setNextOrderNumber(offlineNextOrderNumber);
       if (user && shift) {
         const queuedOrders = await listarVentasOfflineEnColaPos(shift.uuid);
@@ -373,6 +390,30 @@ export const PosPage = () => {
     if (user) await syncPendingCloseEvents(user.id);
   };
 
+  useEffect(() => {
+    if (!user || offlineMode || isSubmitting || hasPendingPayment || hasQueuedOfflineSales) return;
+    let cancelled = false;
+    let busy = false;
+    const refreshFolio = async () => {
+      if (document.hidden || busy || !navigator.onLine) return;
+      busy = true;
+      try {
+        const state = await solicitarApi<ShiftStateResponse>('/api/shifts/current/');
+        if (!cancelled && state.shift?.uuid === shift?.uuid) {
+          setNextOrderNumber(n => Math.max(n, state.next_order_number));
+        }
+      } catch { /* La cotización vuelve a validar el turno. */ }
+      finally { busy = false; }
+    };
+    window.addEventListener('focus', refreshFolio);
+    document.addEventListener('visibilitychange', refreshFolio);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', refreshFolio);
+      document.removeEventListener('visibilitychange', refreshFolio);
+    };
+  }, [user, offlineMode, shift?.uuid, isSubmitting, hasPendingPayment, hasQueuedOfflineSales]);
+
   const comprobarTurnoAntesDeVenta = useCallback(async (): Promise<boolean> => {
     if (!shift?.is_open) {
       setErrorMessage('No hay un turno abierto para registrar la venta.');
@@ -396,12 +437,30 @@ export const PosPage = () => {
   }, [shift, offlineMode]);
 
   const handleReconnect = async (silent = false) => {
+    if (user?.id === OFFLINE_CONTINGENCY_USER_ID) {
+      try {
+        const session = await solicitarApi<{ user: PosUser }>('/api/auth/session/');
+        await migrarDatosOfflineContingenciaPos(session.user.id);
+        await sincronizarOperacionesOffline(session.user.id);
+        setUser(session.user);
+      } catch {
+        if (!silent) {
+          const saved = await cargarAccesoOfflinePos().catch(() => null);
+          const account = saved?.user.username || localStorage.getItem('san-martin-pos:last-username') || '';
+          setReconnectUsername(account);
+          setReconnectUsernameKnown(Boolean(account));
+          setShowReconnect(true);
+        }
+        return;
+      }
+    }
     setIsSubmitting(true);
     setErrorMessage('');
     try {
       await cargarTokenCsrf(true);
       const session = await solicitarApi<{ user: PosUser }>('/api/auth/session/');
-      await migrarDatosOfflineContingenciaPos(session.user.id).catch(() => undefined);
+      await migrarDatosOfflineContingenciaPos(session.user.id);
+      await sincronizarOperacionesOffline(session.user.id);
       await syncPendingOpenEvents(session.user.id);
       const cachedShift = await cargarTurnoDesdeCachePos<CashShift>(session.user.id);
       const queuedSales = cachedShift?.shift ? await listarVentasOfflineEnColaPos(cachedShift.shift.uuid) : [];
@@ -431,6 +490,63 @@ export const PosPage = () => {
       if (!silent) setErrorMessage(error instanceof Error ? `${error.message} Inicia sesión online para reanudar la sincronización.` : 'No se pudo reconectar con el servidor.');
     } finally { setIsSubmitting(false); }
   };
+
+  const reconnectContingency = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setIsSubmitting(true);
+    try {
+      const response = await solicitarApi<{ user: PosUser }>('/api/auth/login/', {
+        method: 'POST', body: { username: reconnectUsername.trim(), password: reconnectPassword },
+      });
+      await migrarDatosOfflineContingenciaPos(response.user.id);
+      await sincronizarOperacionesOffline(response.user.id);
+      const current = await solicitarApi<ShiftStateResponse>('/api/shifts/current/');
+      await guardarAccesoOfflinePos({ user: response.user });
+      await guardarTurnoEnCachePos(response.user.id, current);
+      setUser(response.user); setShift(current.shift); setAnotherShiftOpen(current.another_shift_open);
+      setNextOrderNumber(current.next_order_number); setOfflineMode(false);
+      setPendingShiftEvents(await listarEventosTurnoOfflinePos(response.user.id));
+      setReconnectPassword(''); setShowReconnect(false); setErrorMessage('');
+      void precargarCatalogoPos().catch(() => undefined);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'No se pudo reconectar. Los datos siguen guardados.');
+    } finally { setIsSubmitting(false); }
+  };
+
+  useEffect(() => {
+    if (!user || offlineMode || user.id === OFFLINE_CONTINGENCY_USER_ID) return;
+    let active = false;
+    const sync = async () => {
+      if (active || !navigator.onLine) return;
+      active = true;
+      try {
+        const hadPending = (await listarEventosTurnoOfflinePos(user.id)).length > 0
+          || (await listarVentasOfflineEnColaPos()).length > 0
+          || (await cambiosCatalogoPendientes()).length > 0;
+        await sincronizarOperacionesOffline(user.id);
+        if (!cancelled) {
+          setPendingShiftEvents(await listarEventosTurnoOfflinePos(user.id));
+          if (hadPending) {
+            window.dispatchEvent(new Event('pos:catalog-updated'));
+            const current = await solicitarApi<ShiftStateResponse>('/api/shifts/current/');
+            if (!cancelled && !(await listarEventosTurnoOfflinePos(user.id)).length) {
+              setShift(current.shift);
+              setAnotherShiftOpen(current.another_shift_open);
+              setNextOrderNumber(current.next_order_number);
+              await guardarTurnoEnCachePos(user.id, current);
+            }
+          }
+        }
+      } catch (error) {
+        console.warn('La cola local sigue pendiente de sincronización.', error);
+      } finally { active = false; }
+    };
+    let cancelled = false;
+    const timer = window.setInterval(() => void sync(), 30_000);
+    window.addEventListener('online', sync);
+    void sync();
+    return () => { cancelled = true; window.clearInterval(timer); window.removeEventListener('online', sync); };
+  }, [user, offlineMode]);
 
   useEffect(() => {
     if (!user || !offlineMode) return;
@@ -485,7 +601,8 @@ export const PosPage = () => {
         setUser(response.user);
         await guardarAccesoOfflinePos({ user: response.user }).catch(() => undefined);
         void precargarCatalogoPos().catch(() => undefined);
-        await migrarDatosOfflineContingenciaPos(response.user.id).catch(() => undefined);
+        await migrarDatosOfflineContingenciaPos(response.user.id);
+        await sincronizarOperacionesOffline(response.user.id);
         await syncPendingOpenEvents(response.user.id);
         const cachedShift = await cargarTurnoDesdeCachePos<CashShift>(response.user.id);
         const queuedSales = cachedShift?.shift ? await listarVentasOfflineEnColaPos(cachedShift.shift.uuid) : [];
@@ -568,7 +685,8 @@ export const PosPage = () => {
       setOfflineMode(false);
       await guardarAccesoOfflinePos({ user: response.user });
       void precargarCatalogoPos().catch(() => undefined);
-      await migrarDatosOfflineContingenciaPos(response.user.id).catch(() => undefined);
+      await migrarDatosOfflineContingenciaPos(response.user.id);
+      await sincronizarOperacionesOffline(response.user.id);
       await syncPendingOpenEvents(response.user.id);
       const cachedShift = await cargarTurnoDesdeCachePos<CashShift>(response.user.id);
       const queuedSales = cachedShift?.shift ? await listarVentasOfflineEnColaPos(cachedShift.shift.uuid) : [];
@@ -607,16 +725,10 @@ export const PosPage = () => {
         try {
           const record = await cargarAccesoOfflinePos();
           const normalizedInput = username.trim().toLocaleLowerCase();
-          if (record && record.user.username.trim().toLocaleLowerCase() === normalizedInput) {
-            const cached = await cargarTurnoDesdeCachePos<CashShift>(record.user.id);
-            await restoreOfflineSession(record.user, cached ?? EMPTY_OFFLINE_SHIFT_STATE);
-            setPassword('');
-            return;
-          }
           const matchesContingency =
-            Boolean(OFFLINE_CONTINGENCY_USERNAME && OFFLINE_CONTINGENCY_PASSWORD) &&
+            Boolean(OFFLINE_CONTINGENCY_USERNAME) &&
             normalizedInput === OFFLINE_CONTINGENCY_USERNAME.toLocaleLowerCase() &&
-            password === OFFLINE_CONTINGENCY_PASSWORD;
+            await verificarContingencia(password);
           if (matchesContingency) {
             const contingencyUser: PosUser = {
               id: OFFLINE_CONTINGENCY_USER_ID,
@@ -658,6 +770,10 @@ export const PosPage = () => {
     setIsSubmitting(true);
     setErrorMessage('');
     try {
+      if (user && user.id !== OFFLINE_CONTINGENCY_USER_ID) {
+        try { localStorage.setItem('san-martin-pos:last-username', user.username); } catch { /* Pedir usuario al reconectar. */ }
+      }
+      await cerrarAccesoOfflinePos();
       if (!offlineMode) await solicitarApi<void>('/api/auth/logout/', { method: 'POST' });
       setUser(null);
       setOfflineMode(false);
@@ -675,7 +791,7 @@ export const PosPage = () => {
 
   const handleOpenShift = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (hasQueuedOfflineSales) {
+    if (hasQueuedOfflineSales && !offlineMode) {
       setErrorMessage('Sincroniza las ventas y anulaciones pendientes del turno anterior antes de abrir otra caja.');
       return;
     }
@@ -810,7 +926,7 @@ export const PosPage = () => {
           payload: { closed_at: closedAt, counted_cash: countedCash, closed_automatically: false, notes: closingNotes },
         });
         setPendingShiftEvents(await listarEventosTurnoOfflinePos(user.id));
-        setShift(closedShift);
+        setShift(null);
         setLastClosedShift(closedShift);
         await printShiftCloseReceipt(closedShift);
         setClosingNotes('');
@@ -900,6 +1016,15 @@ export const PosPage = () => {
 
   return (
     <main className="pos-shell min-h-screen bg-[#0D0D0D] px-4 py-5 text-gray-100 sm:px-6 sm:py-8 2xl:px-10">
+      {showReconnect && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+        <form role="dialog" aria-modal="true" aria-label="Reconectar caja" onSubmit={reconnectContingency} className="w-full max-w-sm space-y-4 rounded-2xl bg-[#171717] p-6">
+          <h2 className="text-xl font-bold">Reconectar caja</h2>
+            {reconnectUsernameKnown && <button type="button" onClick={() => setReconnectUsernameKnown(false)}>Cambiar usuario ({reconnectUsername})</button>}
+            {!reconnectUsernameKnown && <label className="block">Usuario del servidor<input required autoComplete="username" value={reconnectUsername} onChange={e => setReconnectUsername(e.target.value)} className="mt-2 w-full rounded bg-black p-3" /></label>}
+          <label className="block">Contraseña<input autoFocus required type="password" autoComplete="current-password" value={reconnectPassword} onChange={e => setReconnectPassword(e.target.value)} className="mt-2 w-full rounded bg-black p-3" /></label>
+          <div className="flex gap-3"><button disabled={isSubmitting} className="rounded bg-yellow-400 px-4 py-2 text-black">Reconectar</button><button type="button" onClick={() => { setShowReconnect(false); setReconnectPassword(''); }}>Cancelar</button></div>
+        </form>
+      </div>}
       <div className="mx-auto w-full max-w-[1600px]">
         {!user && (
           <header className="mb-6 flex flex-col gap-3 sm:mb-8 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
@@ -1058,6 +1183,7 @@ export const PosPage = () => {
 
               {/* Bloque 2: Estado de Red, Reloj de Santiago y Control de Sesión (Cápsulas Uniformes h-10) */}
               <div className="flex flex-wrap items-center justify-between xl:justify-end gap-2.5">
+                {user && <button type="button" className="rounded-lg border border-white/15 px-3 py-2 text-xs text-gray-300" onClick={() => void descargarRespaldoOffline(user.id).catch(error => setErrorMessage(String(error)))}>Descargar respaldo</button>}
                 {/* Conectividad & Sincronización */}
                 {offlineMode ? (
                   <button
@@ -1232,7 +1358,7 @@ export const PosPage = () => {
             )}
             {shift?.is_open ? (
             <div className="pos-shift-layout min-w-0 space-y-5">
-              <PosSalesPanel shiftUuid={shift.uuid} nextOrderNumber={nextOrderNumber} offlineMode={offlineMode} shiftSyncBlocked={pendingShiftEvents.some(item => item.event_type === 'CLOSE')} onSale={handleSaleSaved} onPendingPaymentChange={setHasPendingPayment} onQueueChange={setHasQueuedOfflineSales} onBeforeCreateSale={comprobarTurnoAntesDeVenta} />
+              <PosSalesPanel shiftUuid={shift.uuid} userId={user!.id} nextOrderNumber={nextOrderNumber} offlineMode={offlineMode} onSale={handleSaleSaved} onPendingPaymentChange={setHasPendingPayment} onQueueChange={setHasQueuedOfflineSales} onBeforeCreateSale={comprobarTurnoAntesDeVenta} />
               <aside aria-labelledby="pos-active-shift-title" className="pos-shift-summary grid min-w-0 gap-5 rounded-2xl border border-emerald-500/20 bg-[#171717] p-5 shadow-xl sm:p-6 lg:grid-cols-2">
                 <header className="flex items-start justify-between gap-4 lg:col-span-2">
                   <div>
@@ -1299,16 +1425,14 @@ export const PosPage = () => {
                 {hasPendingPayment && <p role="alert" className="rounded-xl border border-amber-400/20 bg-amber-500/[0.07] p-3 text-xs leading-relaxed text-amber-200 lg:col-span-2">Hay una cotización o pago pendiente; resuélvelo antes de cerrar el turno.</p>}
               </aside>
               </div>
-            ) : shift && offlineMode ? (
-              <div className="rounded-2xl border border-white/10 bg-[#171717] p-5 text-sm text-gray-300">Turno cerrado.</div>
-            ) : anotherShiftOpen ? (
+            ) : anotherShiftOpen && !offlineMode ? (
               <div className="rounded-2xl border border-amber-500/30 bg-amber-950/20 p-6">
                 <h2 className="font-heading text-xl font-bold text-white">Hay otro turno abierto</h2>
                 <p className="mt-2 text-sm text-amber-100/80">
                   La regla de caja permite un solo turno abierto. Solicita al responsable que lo cierre antes de abrir otro.
                 </p>
               </div>
-            ) : pendingShiftEvents.some((item) => item.event_type === 'OPEN') ? (
+            ) : !offlineMode && pendingShiftEvents.some((item) => item.event_type === 'OPEN') ? (
               <div
                 role="status"
                 className="space-y-4 rounded-2xl border border-amber-500/25 bg-amber-950/20 p-6 text-sm text-amber-100"
@@ -1347,7 +1471,7 @@ export const PosPage = () => {
                   </button>
                 </div>
               </div>
-            ) : hasQueuedOfflineSales ? (
+            ) : !offlineMode && hasQueuedOfflineSales ? (
               <div role="status" className="rounded-2xl border border-amber-500/25 bg-amber-950/20 p-5 text-sm text-amber-100"><p className="font-semibold">Hay operaciones offline de un turno cerrado pendientes de conciliación.</p><p className="mt-1 text-amber-100/75">Los datos siguen guardados en este equipo. Sincronízalos antes de abrir otra caja.</p><button type="button" onClick={() => void handleReconnect()} disabled={isSubmitting} className="mt-3 rounded-lg border border-amber-200/30 px-3 py-2 text-xs font-semibold text-amber-100 disabled:opacity-50">Reintentar conciliación</button></div>
             ) : (
               <form
@@ -1387,7 +1511,7 @@ export const PosPage = () => {
 
                 <button
                   type="submit"
-                  disabled={isSubmitting || pendingShiftEvents.some(item => item.event_type === 'OPEN')}
+                  disabled={isSubmitting || (!offlineMode && pendingShiftEvents.some(item => item.event_type === 'OPEN'))}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#DC2626] to-[#B91C1C] px-4 py-3 font-bold text-white transition hover:brightness-110 disabled:cursor-wait disabled:opacity-60"
                 >
                   <CircleDollarSign className="h-5 w-5" />

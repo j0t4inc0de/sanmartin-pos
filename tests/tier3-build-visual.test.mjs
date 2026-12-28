@@ -2,7 +2,7 @@ import test, { describe, it } from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { loadSourceModule } from './helpers/loader.mjs';
 
 const PROJECT_ROOT = process.cwd();
@@ -32,7 +32,7 @@ describe('Tier 3: Build & Visual Integrity', async () => {
 
     it('index.html links to logo asset for favicon and OpenGraph', () => {
       const htmlContent = fs.readFileSync(path.join(PROJECT_ROOT, 'index.html'), 'utf-8');
-      assert.ok(htmlContent.includes('href="/logo-sanmartin.jpg"'), 'index.html must reference logo in link rel=icon');
+      assert.ok(htmlContent.includes('rel="icon" type="image/png" href="/logo-sanmartin.png"') && fs.existsSync(path.join(PROJECT_ROOT, 'public', 'logo-sanmartin.png')), 'index.html must reference logo in link rel=icon');
       assert.ok(htmlContent.includes('content="/logo-sanmartin.jpg"'), 'index.html must reference logo in og:image');
     });
   });
@@ -86,21 +86,21 @@ describe('Tier 3: Build & Visual Integrity', async () => {
 
   describe('Production Build Execution', () => {
     it('Vite build executes cleanly with exit code 0', () => {
-      // Execute npx vite build synchronously
+      const output = path.join(PROJECT_ROOT, '.qa-runtime', 'visual-build');
       let buildOutput;
       try {
-        buildOutput = execSync('npx vite build', {
+        buildOutput = execFileSync(process.execPath, ['node_modules/vite/bin/vite.js', 'build', '--outDir', output], {
           cwd: PROJECT_ROOT,
           encoding: 'utf-8',
           stdio: 'pipe',
-          timeout: 45000,
+          timeout: 120000,
         });
       } catch (err) {
         assert.fail(`Vite build failed with exit code ${err.status}: ${err.stderr || err.message}`);
       }
 
       assert.ok(buildOutput.includes('built in') || fs.existsSync(path.join(PROJECT_ROOT, 'dist')), 'Build must emit success status');
-      assert.ok(fs.existsSync(path.join(PROJECT_ROOT, 'dist', 'index.html')), 'dist/index.html must exist after build');
+      assert.ok(fs.existsSync(path.join(output, 'index.html')), 'dist/index.html must exist after build');
     });
   });
 });

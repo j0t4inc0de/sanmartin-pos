@@ -6,11 +6,11 @@ describe('Offline Catalog & Persistence (Problema 2)', async () => {
   const defaultCatalogModule = await loadSourceModule('./src/data/defaultCatalog.ts');
   const posLocalStore = await loadSourceModule('./src/services/posLocalStore.ts');
 
-  it('contains exactly 8 categories and 64 products in base catalog', () => {
+  it('contains the current public catalog in the fallback', () => {
     const base = defaultCatalogModule.BASE_POS_CATALOG;
     assert.ok(base, 'BASE_POS_CATALOG should exist');
-    assert.equal(base.categories.length, 8, 'Must have exactly 8 categories');
-    assert.equal(base.products.length, 64, 'Must have exactly 64 products');
+    assert.equal(base.categories.length, 9);
+    assert.equal(base.products.length, 86);
     assert.ok(base.modifiers.length > 0, 'Must have base modifiers');
   });
 
@@ -20,7 +20,7 @@ describe('Offline Catalog & Persistence (Problema 2)', async () => {
     const ids = new Set();
 
     for (const cat of base.categories) {
-      assert.ok(cat.id > 0, `Category ${cat.name} must have positive ID`);
+      assert.ok(Number.isSafeInteger(cat.id) && cat.id < 0, `Category ${cat.name} must have a local ID`);
       assert.ok(cat.slug, `Category ${cat.name} must have a slug`);
       assert.ok(cat.name, `Category must have a name`);
       assert.equal(cat.is_active, true, `Category ${cat.name} should be active`);
@@ -31,14 +31,14 @@ describe('Offline Catalog & Persistence (Problema 2)', async () => {
     }
   });
 
-  it('all 64 products have valid prices, categories, and ingredients', () => {
+  it('all products have valid prices, categories, and ingredients', () => {
     const base = defaultCatalogModule.BASE_POS_CATALOG;
     const catIds = new Set(base.categories.map(c => c.id));
     const slugs = new Set();
     const ids = new Set();
 
     for (const prod of base.products) {
-      assert.ok(prod.id > 0, `Product ${prod.name} must have positive ID`);
+      assert.ok(Number.isSafeInteger(prod.id) && prod.id < 0, `Product ${prod.name} must have a local ID`);
       assert.ok(prod.slug, `Product ${prod.name} must have a slug`);
       assert.ok(prod.name, `Product must have a name`);
       assert.ok(prod.price >= 0, `Product ${prod.name} must have valid non-negative price`);
@@ -64,8 +64,8 @@ describe('Offline Catalog & Persistence (Problema 2)', async () => {
     const catalog1 = posLocalStore.obtenerCatalogoBasePos();
     const catalog2 = posLocalStore.obtenerCatalogoBasePos();
 
-    assert.equal(catalog1.products.length, 64);
-    assert.equal(catalog2.products.length, 64);
+    assert.equal(catalog1.products.length, defaultCatalogModule.BASE_POS_CATALOG.products.length);
+    assert.equal(catalog2.products.length, defaultCatalogModule.BASE_POS_CATALOG.products.length);
     assert.notEqual(catalog1, catalog2, 'Must be distinct clone instances');
   });
 
@@ -73,8 +73,8 @@ describe('Offline Catalog & Persistence (Problema 2)', async () => {
     // In node test environment without indexedDB, cargarCatalogoPos falls back to base catalog
     const stored = await posLocalStore.cargarCatalogoPos();
     assert.ok(stored, 'cargarCatalogoPos must never return null');
-    assert.equal(stored.catalog.categories.length, 8);
-    assert.equal(stored.catalog.products.length, 64);
+    assert.equal(stored.catalog.categories.length, defaultCatalogModule.BASE_POS_CATALOG.categories.length);
+    assert.equal(stored.catalog.products.length, defaultCatalogModule.BASE_POS_CATALOG.products.length);
     assert.ok(stored.catalog.modifiers.length > 0);
   });
 

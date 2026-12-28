@@ -107,12 +107,14 @@ describe('POS 409 Conflict & Folio Reconciliation Suite', () => {
     assert.ok(fs.existsSync(posPagePath), 'PosPage.tsx exists');
     const content = fs.readFileSync(posPagePath, 'utf-8');
 
-    // Check visibility change handler refreshes shift when online
-    assert.match(content, /if\s*\(!offlineMode\)\s*\{\s*void\s+refreshShift\(\)\.catch/);
-
-    // Check comprobarTurnoAntesDeVenta throttled refresh
-    assert.match(content, /lastShiftRefreshRef/);
-    assert.match(content, /if\s*\(!offlineMode\s*&&/);
+    assert.ok(content.includes("window.addEventListener('focus', refreshFolio)"));
+    assert.ok(content.includes("document.addEventListener('visibilitychange', refreshFolio)"));
+    assert.ok(content.includes("window.removeEventListener('focus', refreshFolio)"));
+    assert.ok(content.includes("document.removeEventListener('visibilitychange', refreshFolio)"));
+    const check = content.slice(content.indexOf('const comprobarTurnoAntesDeVenta'), content.indexOf('const handleReconnect'));
+    assert.ok(check.includes("'/api/shifts/current/'"));
+    assert.ok(check.includes('current.shift.uuid !== shift.uuid'));
+    assert.ok(check.includes('setNextOrderNumber(current.next_order_number)'));
   });
 
   it('posLocalStore.ts preserves conflict_error in PosPendingPaymentDraft', () => {

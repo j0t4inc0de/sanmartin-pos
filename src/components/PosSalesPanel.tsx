@@ -3,12 +3,13 @@ import { ChevronDown, Filter, Image as ImageIcon, Minus, Plus, ReceiptText, Refr
 import { ApiError, solicitarApi } from '../services/apiClient';
 import { usePosDialogs } from './PosDialogs';
 import { ClpInput, normalizeClpDigits } from './ClpInput';
+import { cambiosCatalogoPendientes } from '../services/posOfflineCatalog';
+import { sincronizarOperacionesOffline } from '../services/posOfflineSync';
 import { printPosSale } from '../services/posPrinter';
 import { Alert } from './Alert';
 import { PosSnackbarAlert } from './PosSnackbarAlert';
 import { playSaleSuccessSound } from '../utils/soundEffects';
 import {
-  asegurarModificadoresEnServidor,
   cargarBorradorVentaPos,
   cargarCobroPendientePos,
   cargarCatalogoPos,
@@ -22,8 +23,6 @@ import {
   eliminarVentaOfflineDeColaPos,
   listarVentasOfflineEnColaPos,
   listarAnulacionesOfflinePos,
-  marcarErrorVentaOfflineEnColaPos,
-  marcarErrorAnulacionOfflinePos,
   guardarAnulacionOfflinePos,
   eliminarAnulacionOfflinePos,
   guardarVentaOfflineEnColaPos,
@@ -93,7 +92,7 @@ const parseCashInput = (value: string): number | null => {
 };
 const button = 'rounded-lg border border-white/10 px-3 py-2 text-sm text-gray-200 hover:bg-white/10 disabled:opacity-40';
 
-export const PosSalesPanel = ({ shiftUuid, nextOrderNumber, onSale, onPendingPaymentChange, onQueueChange, onBeforeCreateSale, offlineMode = false, shiftSyncBlocked = false }: { shiftUuid: string; nextOrderNumber: number; onSale: (nextOrderNumber?: number, offlineCancellation?: { payment_method: PaymentMethod | null; total_amount: number }) => Promise<void>; onPendingPaymentChange: (pending: boolean) => void; onQueueChange: (pending: boolean) => void; onBeforeCreateSale: () => Promise<boolean>; offlineMode?: boolean; shiftSyncBlocked?: boolean }) => {
+export const PosSalesPanel = ({ shiftUuid, userId, nextOrderNumber, onSale, onPendingPaymentChange, onQueueChange, onBeforeCreateSale, offlineMode = false, shiftSyncBlocked = false }: { shiftUuid: string; userId: number; nextOrderNumber: number; onSale: (nextOrderNumber?: number, offlineCancellation?: { payment_method: PaymentMethod | null; total_amount: number }) => Promise<void>; onPendingPaymentChange: (pending: boolean) => void; onQueueChange: (pending: boolean) => void; onBeforeCreateSale: () => Promise<boolean>; offlineMode?: boolean; shiftSyncBlocked?: boolean }) => {
   const { confirm, prompt } = usePosDialogs();
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [orders, setOrders] = useState<OrderHistoryItem[]>([]);
@@ -427,13 +426,22 @@ export const PosSalesPanel = ({ shiftUuid, nextOrderNumber, onSale, onPendingPay
   const loadCatalog = async (background = false) => {
     if (catalogSyncInProgress.current) return;
     catalogSyncInProgress.current = true;
-    if (!background) { setLoadingCatalog(true); setError(''); }
+    if (!background) setError('');
     let savedCatalog: StoredCatalog | null = null;
     try {
       savedCatalog = await cargarCatalogoPos();
-      if (savedCatalog) setCatalog({ ...savedCatalog.catalog, modifiers: deduplicarModificadores(savedCatalog.catalog.modifiers) });
+      if (savedCatalog) {
+        setCatalog({ ...savedCatalog.catalog, modifiers: deduplicarModificadores(savedCatalog.catalog.modifiers) });
+        setLoadingCatalog(false);
+      }
+      if ((await cambiosCatalogoPendientes()).length) {
+        catalogSyncInProgress.current = false;
+        return;
+      }
     } catch {
-      // Almacenamiento local no accesible
+      const base = obtenerCatalogoBasePos();
+      setCatalog(base);
+      setLoadingCatalog(false);
     }
 
     try {
@@ -461,28 +469,12 @@ export const PosSalesPanel = ({ shiftUuid, nextOrderNumber, onSale, onPendingPay
           ? `/api/pos/catalog/?updated_after=${encodeURIComponent(cursor!)}`
           : '/api/pos/catalog/';
         const response = await solicitarApi<CatalogDelta>(endpoint);
+        if ((await cambiosCatalogoPendientes()).length) return;
         const freshCatalog = isRealServerCatalog && savedCatalog
           ? applyCatalogDelta(savedCatalog.catalog, response)
           : response;
 
-        if (!offlineMode) {
-          try {
-            const needsSync = !freshCatalog.modifiers || freshCatalog.modifiers.length === 0 || freshCatalog.modifiers.some(m => m.updated_at === '2026-01-01T00:00:00.000Z');
-            if (needsSync) {
-              const synced = await asegurarModificadoresEnServidor(freshCatalog.modifiers);
-              if (synced && synced.length > 0) {
-                freshCatalog.modifiers = synced;
-              }
-            }
-          } catch (err) {
-            console.warn('No se pudo verificar o asegurar modificadores en servidor:', err);
-          }
-        }
-
         freshCatalog.modifiers = deduplicarModificadores(freshCatalog.modifiers);
-        if (!freshCatalog.modifiers || freshCatalog.modifiers.length === 0) {
-          freshCatalog.modifiers = obtenerCatalogoBasePos().modifiers;
-        }
         setCatalog(freshCatalog);
 
         // Reconcile and re-map any existing cart lines or selected items
@@ -526,7 +518,7 @@ export const PosSalesPanel = ({ shiftUuid, nextOrderNumber, onSale, onPendingPay
       }
     } finally {
       catalogSyncInProgress.current = false;
-      if (!background) setLoadingCatalog(false);
+      setLoadingCatalog(false);
     }
   };
   const loadOrders = async () => {
@@ -548,35 +540,12 @@ export const PosSalesPanel = ({ shiftUuid, nextOrderNumber, onSale, onPendingPay
     syncInProgress.current = true;
     setSyncingOfflineOrders(true);
     try {
+      await sincronizarOperacionesOffline(userId);
       const queue = await loadOfflineOrders();
       const cancellationQueue = await loadOfflineCancellations();
-      let syncFailed = false;
-      for (const order of queue) {
-        try {
-          const { saved_at: _savedAt, sync_error: _syncError, ...payload } = order;
-          await solicitarApi('/api/orders/sync/', { method: 'POST', body: payload });
-          await eliminarVentaOfflineDeColaPos(order.uuid);
-        } catch (error) {
-          await marcarErrorVentaOfflineEnColaPos(order.uuid, error instanceof Error ? error.message : 'No se pudo sincronizar.');
-          syncFailed = true;
-          break;
-        }
-      }
-      if (!syncFailed) {
-        for (const cancellation of cancellationQueue) {
-          try {
-            await solicitarApi(`/api/orders/${cancellation.order_uuid}/cancel/`, { method: 'POST', body: { reason: cancellation.reason } });
-            await eliminarAnulacionOfflinePos(cancellation.order_uuid);
-          } catch (error) {
-            await marcarErrorAnulacionOfflinePos(cancellation.order_uuid, error instanceof Error ? error.message : 'No se pudo sincronizar la anulación.');
-            syncFailed = true;
-            break;
-          }
-        }
-      }
       const remaining = await loadOfflineOrders();
       const remainingCancellations = await loadOfflineCancellations();
-      if (navigator.onLine && !syncFailed) {
+      if (navigator.onLine) {
         await loadOrders();
         if ((queue.length > 0 || cancellationQueue.length > 0) && remaining.length === 0 && remainingCancellations.length === 0) await onSale();
       }
@@ -606,7 +575,9 @@ export const PosSalesPanel = ({ shiftUuid, nextOrderNumber, onSale, onPendingPay
     const normalize = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('es-CL').trim();
     const query = normalize(productSearch);
     return catalog?.products.filter(product =>
-      (category === 'all' || product.category_id === category)
+      product.is_active !== false && product.is_available !== false
+      && catalog.categories.find(item => item.id === product.category_id)?.is_active !== false
+      && (category === 'all' || product.category_id === category)
       && (!query || normalize(product.name).includes(query))
     ) ?? [];
   }, [catalog, category, productSearch]);
@@ -672,7 +643,9 @@ export const PosSalesPanel = ({ shiftUuid, nextOrderNumber, onSale, onPendingPay
       const uuid = crypto.randomUUID();
       const createdAt = new Date().toISOString();
       let response: QuoteResponse;
-      if (offlineMode) {
+      const useLocalQuote = offlineMode || (await cambiosCatalogoPendientes()).length > 0
+        || lines.some(line => line.product_id < 0 || line.modifiers.some(mod => mod.modifier_id < 0));
+      if (useLocalQuote) {
         const items = lines.map(line => {
           const product = catalog.products.find(item => item.id === line.product_id)
             || catalog.products.find(item => item.name.trim().toLowerCase() === line.product_name.trim().toLowerCase())!;
@@ -738,7 +711,7 @@ export const PosSalesPanel = ({ shiftUuid, nextOrderNumber, onSale, onPendingPay
         is_delivery: consumptionType === 'PARA_LLEVAR' && isDelivery,
         delivery_address: consumptionType === 'PARA_LLEVAR' && isDelivery ? deliveryAddress.trim() : '',
         price_confirmation_accepted: true,
-        offline_created: offlineMode,
+        offline_created: useLocalQuote,
       };
       if (!await persistPendingPayment(quotedOrder, paymentMethod, amountReceived, 'PREPARADO')) {
         setError('No se pudo guardar localmente la cotización, el UUID y el folio. El paso de pago no se habilitó.');
@@ -1191,12 +1164,12 @@ export const PosSalesPanel = ({ shiftUuid, nextOrderNumber, onSale, onPendingPay
     {offlineMode ? (
       <details className="pos-info-disclosure border-t border-white/10 pt-3">
         <summary>Ventas recientes <span className="pos-disclosure-meta">{offlineOrders.length} registros</span></summary>
-        {!offlineOrders.length ? <p className="text-xs text-gray-500">Todavía no hay ventas registradas.</p> : <div className="space-y-2">{offlineOrders.map(order => { const cancelled = offlineCancellations.some(item => item.order_uuid === order.uuid); const total = order.items.reduce((sum, item) => sum + item.quantity * (item.unit_price + item.modifiers.reduce((extra, modifier) => extra + modifier.price_at_sale * modifier.quantity_per_unit, 0)), 0) + (order.delivery_fee ?? 0); return <div key={order.uuid} className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#0D0D0D] p-3"><div><p className="text-sm font-medium text-white">#{String(order.shift_order_number).padStart(3, '0')} · {formatPrice(total)} · {order.payment_method?.replace('_', ' ') ?? 'Sin pago registrado'}</p><p className="text-xs text-gray-500">{new Intl.DateTimeFormat('es-CL', {dateStyle:'short', timeStyle:'short'}).format(new Date(order.created_at))}</p></div><div className="flex items-center gap-2"><span className={`text-xs ${cancelled ? 'text-red-300' : 'text-emerald-300'}`}>{cancelled ? 'ANULADA' : 'COMPLETADA'}</span>{!cancelled && (order.consumption_type === 'CONSUMO' ? <button type="button" disabled={busy || syncingOfflineOrders} className="rounded-lg border border-red-500/30 px-3 py-2 text-xs text-red-200 hover:bg-red-950/40 disabled:opacity-40" onClick={() => void discardLegacyOfflineOrder(order)}>Retirar</button> : <button type="button" disabled={busy || syncingOfflineOrders} className="rounded-lg border border-red-500/30 px-3 py-2 text-xs text-red-200 hover:bg-red-950/40 disabled:opacity-40" onClick={() => void cancelOfflineOrder(order)}>Anular</button>)}</div></div>; })}</div>}
+        {!offlineOrders.length ? <p className="text-xs text-gray-500">Todavía no hay ventas registradas.</p> : <div className="space-y-2">{offlineOrders.map(order => { const cancelled = offlineCancellations.some(item => item.order_uuid === order.uuid); const total = order.items.reduce((sum, item) => sum + item.quantity * (item.unit_price + item.modifiers.reduce((extra, modifier) => extra + modifier.price_at_sale * modifier.quantity_per_unit, 0)), 0) + (order.delivery_fee ?? 0); return <div key={order.uuid} className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#0D0D0D] p-3"><div><p className="text-sm font-medium text-white">#{String(order.shift_order_number).padStart(3, '0')} · {formatPrice(total)} · {order.payment_method?.replace('_', ' ') ?? 'Sin pago registrado'}</p><p className="text-xs text-gray-500">{new Intl.DateTimeFormat('es-CL', {dateStyle:'short', timeStyle:'short'}).format(new Date(order.created_at))}</p></div><div className="flex items-center gap-2"><span className={`pos-sale-status ${cancelled ? 'pos-sale-status--anulada' : 'pos-sale-status--completada'}`}>{cancelled ? 'ANULADA' : 'COMPLETADA'}</span>{!cancelled && (order.consumption_type === 'CONSUMO' ? <button type="button" disabled={busy || syncingOfflineOrders} className="rounded-lg border border-red-500/30 px-3 py-2 text-xs text-red-200 hover:bg-red-950/40 disabled:opacity-40" onClick={() => void discardLegacyOfflineOrder(order)}>Retirar</button> : <button type="button" disabled={busy || syncingOfflineOrders} className="rounded-lg border border-red-500/30 px-3 py-2 text-xs text-red-200 hover:bg-red-950/40 disabled:opacity-40" onClick={() => void cancelOfflineOrder(order)}>Anular</button>)}</div></div>; })}</div>}
       </details>
     ) : <details className="pos-info-disclosure border-t border-white/10 pt-3">
       <summary>Ventas recientes <span className="pos-disclosure-meta">{orders.length} registros</span></summary>
 
-      {!orders.length ? <p className="text-xs text-gray-500">Todavía no hay ventas registradas.</p> : <div className="space-y-2">{orders.map(order => <div key={order.uuid} className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#0D0D0D] p-3"><div><p className="text-sm font-medium text-white">#{String(order.shift_order_number).padStart(3, '0')} · {formatPrice(order.total_amount)} · {order.payment_method?.replace('_', ' ') ?? 'Sin pago registrado'}</p><p className="text-xs text-gray-500">{new Intl.DateTimeFormat('es-CL', {dateStyle:'short', timeStyle:'short'}).format(new Date(order.created_at))}</p>{order.status === 'ANULADA' && <p className="mt-1 text-xs text-red-200">Motivo de anulación: {order.cancellation_reason || 'Sin motivo informado'}</p>}</div><div className="flex items-center gap-2"><span className={`text-xs ${order.status === 'ANULADA' ? 'text-red-300' : 'text-emerald-300'}`}>{order.status === 'ANULADA' ? 'ANULADA' : 'COMPLETADA'}</span><button type="button" className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 px-3 py-2 text-xs font-semibold text-white transition hover:border-[#FACC15]/60 hover:text-[#FACC15]" onClick={() => setOrderDetail(order)}><ReceiptText aria-hidden="true" className="h-4 w-4"/>Ver detalle</button>{order.status === 'COMPLETADA' && order.shift_uuid === shiftUuid && <button type="button" disabled={busy} className="rounded-lg border border-red-500/30 px-3 py-2 text-xs text-red-200 hover:bg-red-950/40 disabled:opacity-40" onClick={() => void cancelOrder(order)}>Anular</button>}</div></div>)}</div>}
+      {!orders.length ? <p className="text-xs text-gray-500">Todavía no hay ventas registradas.</p> : <div className="space-y-2">{orders.map(order => <div key={order.uuid} className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#0D0D0D] p-3"><div><p className="text-sm font-medium text-white">#{String(order.shift_order_number).padStart(3, '0')} · {formatPrice(order.total_amount)} · {order.payment_method?.replace('_', ' ') ?? 'Sin pago registrado'}</p><p className="text-xs text-gray-500">{new Intl.DateTimeFormat('es-CL', {dateStyle:'short', timeStyle:'short'}).format(new Date(order.created_at))}</p>{order.status === 'ANULADA' && <p className="mt-1 text-xs text-red-200">Motivo de anulación: {order.cancellation_reason || 'Sin motivo informado'}</p>}</div><div className="flex items-center gap-2"><span className={`pos-sale-status ${order.status === 'ANULADA' ? 'pos-sale-status--anulada' : 'pos-sale-status--completada'}`}>{order.status === 'ANULADA' ? 'ANULADA' : 'COMPLETADA'}</span><button type="button" className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 px-3 py-2 text-xs font-semibold text-white transition hover:border-[#FACC15]/60 hover:text-[#FACC15]" onClick={() => setOrderDetail(order)}><ReceiptText aria-hidden="true" className="h-4 w-4"/>Ver detalle</button>{order.status === 'COMPLETADA' && order.shift_uuid === shiftUuid && <button type="button" disabled={busy} className="rounded-lg border border-red-500/30 px-3 py-2 text-xs text-red-200 hover:bg-red-950/40 disabled:opacity-40" onClick={() => void cancelOrder(order)}>Anular</button>}</div></div>)}</div>}
     </details>}
     {!!printJobs.length && <details className="pos-info-disclosure border-t border-white/10 pt-3">
       <summary>Impresiones recientes <span className="pos-disclosure-meta">{printJobs.length} comprobantes · este equipo</span></summary>

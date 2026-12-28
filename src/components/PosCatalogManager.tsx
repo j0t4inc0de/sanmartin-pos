@@ -1,10 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Archive, ArrowLeft, Check, CirclePlus, ImagePlus, Package, RefreshCw, RotateCcw, Search, Tag, Trash2, X } from 'lucide-react';
 import { solicitarApi } from '../services/apiClient';
-import { asegurarModificadoresEnServidor, cargarCatalogoPos, deduplicarModificadores, guardarCatalogoPos, obtenerCatalogoBasePos, type StoredCatalog } from '../services/posLocalStore';
+import { cargarCatalogoPos, deduplicarModificadores, guardarCatalogoPos, obtenerCatalogoBasePos, type StoredCatalog } from '../services/posLocalStore';
 import { usePosDialogs } from './PosDialogs';
 import { PosSnackbarAlert } from './PosSnackbarAlert';
 import { ClpInput } from './ClpInput';
+import { cambiosCatalogoPendientes, guardarCambioCatalogoOffline } from '../services/posOfflineCatalog';
 
 type Section = 'products' | 'categories' | 'modifiers';
 interface Category { id: number; slug: string; name: string; sort_order: number; is_active: boolean; updated_at: string; }
@@ -106,6 +107,12 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
   const loadData = async () => {
     setLoading(true);
     setError('');
+    try {
+      const stored = await cargarCatalogoPos();
+      applyStoredCatalog(stored);
+      setLoading(false);
+      if ((await cambiosCatalogoPendientes()).length) return;
+    } catch { /* El respaldo de fábrica sigue disponible. */ }
     if (offlineMode) {
       try {
         const stored = await cargarCatalogoPos();
@@ -127,36 +134,8 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
         solicitarApi<Product[]>('/api/pos/catalog/manage/products/'),
         solicitarApi<Modifier[]>('/api/pos/catalog/manage/modifiers/'),
       ]);
-      let nextModifiers: Modifier[] = (fetchedModifiers && fetchedModifiers.length > 0)
-        ? fetchedModifiers
-        : obtenerCatalogoBasePos().modifiers.map(item => ({
-            id: item.id,
-            name: item.name,
-            price: item.price,
-            modifier_type: item.modifier_type,
-            is_available: item.is_available ?? true,
-            is_active: item.is_active ?? true,
-            updated_at: item.updated_at ?? new Date().toISOString(),
-          }));
-
-      if (!offlineMode && (!fetchedModifiers || fetchedModifiers.length === 0)) {
-        try {
-          const synced = await asegurarModificadoresEnServidor(fetchedModifiers);
-          if (synced && synced.length > 0) {
-            nextModifiers = synced.map(item => ({
-              id: item.id,
-              name: item.name,
-              price: item.price,
-              modifier_type: item.modifier_type,
-              is_available: item.is_available ?? true,
-              is_active: item.is_active ?? true,
-              updated_at: item.updated_at ?? new Date().toISOString(),
-            }));
-          }
-        } catch (err) {
-          console.warn('No se pudo asegurar modificadores en servidor:', err);
-        }
-      }
+      if ((await cambiosCatalogoPendientes()).length) return;
+      let nextModifiers: Modifier[] = fetchedModifiers ?? [];
       nextModifiers = deduplicarModificadores(nextModifiers).map(item => ({
         id: item.id,
         name: item.name,
@@ -194,7 +173,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
           categories: nextCategories,
           products: nextProducts,
           modifiers: nextModifiers,
-        }, false);
+        }, true);
       } catch (storageError) {
         console.warn('No se pudo respaldar el catálogo localmente:', storageError);
       }
@@ -214,7 +193,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
   useEffect(() => { void loadData(); }, [offlineMode]);
 
   const startNew = () => {
-    if (offlineMode) return;
     setSelectedImage(null);
     setError('');
     setMessage('');
@@ -225,7 +203,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
 
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (offlineMode) return;
     if (section === 'products' && (productForm.price === '' || !Number.isSafeInteger(productForm.price) || productForm.price < 0)) {
       setError('Ingresa un precio válido en pesos chilenos.');
       return;
@@ -237,11 +214,12 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
       let path = '';
       let id: number | undefined;
       let body: Record<string, unknown> = {};
+      const queueLocally = offlineMode || (await cambiosCatalogoPendientes()).length > 0
       if (section === 'products') {
         id = productForm.id;
         path = '/api/pos/catalog/manage/products/';
         let imageUrl = productForm.image_url;
-        if (selectedImage) {
+        if (selectedImage && !queueLocally && !(id !== undefined && id < 0) && productForm.category_id >= 0) {
           const imageData = new FormData();
           imageData.append('image', selectedImage);
           const uploaded = await solicitarApi<{ image_url: string }>('/api/pos/catalog/manage/product-images/', { method: 'POST', body: imageData });
@@ -253,7 +231,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
       } else if (section === 'categories') {
         id = categoryForm.id;
         path = '/api/pos/catalog/manage/categories/';
-        body = categoryForm;
+        body = { ...categoryForm };
         delete body.id;
       } else {
         id = modifierForm.id;
@@ -264,10 +242,16 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
         };
         delete body.id;
       }
-      await solicitarApi(`${path}${id ? `${id}/` : ''}`, { method: id ? 'PATCH' : 'POST', body });
-      await loadData();
+      if (queueLocally || (id !== undefined && id < 0) || (typeof body.category_id === 'number' && body.category_id < 0)) {
+        const kind = section;
+        const next = await guardarCambioCatalogoOffline(kind, id, body, section === 'products' ? selectedImage ?? undefined : undefined);
+        applyStoredCatalog({ key: 'current', catalog: next, saved_at: new Date().toISOString() });
+      } else {
+        await solicitarApi(`${path}${id ? `${id}/` : ''}`, { method: id ? 'PATCH' : 'POST', body });
+        await loadData();
+      }
       setSelectedImage(null);
-      setMessage('Cambios guardados. El POS actualizará la carta y el menú automáticamente.');
+      setMessage(offlineMode ? 'Cambio guardado en este equipo para sincronizar.' : 'Cambios guardados. El POS actualizará la carta y el menú automáticamente.');
       window.dispatchEvent(new Event('pos:catalog-updated'));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'No se pudo guardar el cambio. Revisa los datos e inténtalo nuevamente.');
@@ -314,7 +298,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
   const close = onClose;
 
   const deleteProduct = async (item: Product) => {
-    if (offlineMode || saving) return;
+    if (saving) return;
     const confirmed = await confirm({
       title: 'Retirar producto de la carta',
       message: `¿Estás seguro de que deseas retirar “${item.name}” de la carta permanentemente?\n\nEl producto se eliminará del catálogo pero se conservará intacto todo el historial de pedidos y ventas anteriores.`,
@@ -326,6 +310,13 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
     setError('');
     setMessage('');
     try {
+      if (offlineMode || item.id < 0) {
+        const next = await guardarCambioCatalogoOffline('products', item.id, {}, undefined, 'DELETE');
+        applyStoredCatalog({ key: 'current', catalog: next, saved_at: new Date().toISOString() });
+        setMessage('Producto retirado localmente para sincronizar.');
+        window.dispatchEvent(new Event('pos:catalog-updated'));
+        return;
+      }
       await solicitarApi(`/api/pos/catalog/manage/products/${item.id}/`, { method: 'DELETE' });
       const nextProducts = products.filter(p => p.id !== item.id);
       setProducts(nextProducts);
@@ -359,7 +350,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
   };
 
   const toggleActive = async (item: Product | Category | Modifier) => {
-    if (offlineMode || saving) return;
+    if (saving) return;
     const isActive = item.is_active;
     const label = section === 'products' ? 'producto' : section === 'categories' ? 'categoría' : 'modificador';
     const confirmed = await confirm({
@@ -378,6 +369,13 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
     setMessage('');
     try {
       const endpoint = section === 'products' ? 'products' : section === 'categories' ? 'categories' : 'modifiers';
+      if (offlineMode || item.id < 0) {
+        const next = await guardarCambioCatalogoOffline(endpoint, item.id, { is_active: !isActive });
+        applyStoredCatalog({ key: 'current', catalog: next, saved_at: new Date().toISOString() });
+        setMessage('Estado guardado localmente para sincronizar.');
+        window.dispatchEvent(new Event('pos:catalog-updated'));
+        return;
+      }
       await solicitarApi(`/api/pos/catalog/manage/${endpoint}/${item.id}/`, { method: 'PATCH', body: { is_active: !isActive } });
       await loadData();
       setMessage(isActive ? `${label[0].toLocaleUpperCase('es-CL') + label.slice(1)} retirado de la carta. El historial se conserva.` : `${label[0].toLocaleUpperCase('es-CL') + label.slice(1)} restaurado.`);
@@ -413,9 +411,9 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
           <div>
             <p className="pos-catalog-eyebrow text-xs font-extrabold uppercase tracking-widest text-[#FACC15]">Administración del POS</p>
             <h2 id="pos-catalog-title" className="mt-1 font-heading text-2xl font-bold tracking-tight">Catálogo y menú</h2>
-            <p className="pos-workspace-desc mt-1.5 text-sm">
-              Los cambios se guardan en el servidor y se reflejan en el POS y la carta pública.
-            </p>
+            <p className="pos-workspace-desc mt-1.5 text-sm">{offlineMode
+              ? 'Los cambios se guardan en este equipo y se enviarán al servidor al reconectar.'
+              : 'Los cambios se reflejan en el POS y la carta pública al sincronizar.'}</p>
           </div>
           <button
             type="button"
@@ -460,7 +458,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
           <aside className="pos-catalog-list" aria-label={`Lista de ${sectionTitle.toLocaleLowerCase('es-CL')}`}>
             <div className="pos-catalog-list-heading">
               <span>{(productSearch || selectedCategory !== 'all') && section === 'products' ? `${displayedCount} de ${itemsCount} productos` : `${itemsCount} ${sectionTitle.toLocaleLowerCase('es-CL')}`}</span>
-              <button type="button" onClick={startNew} disabled={offlineMode}>
+              <button type="button" onClick={startNew}>
                 <CirclePlus aria-hidden="true" />
                 Nuevo
               </button>
@@ -588,7 +586,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                 </h3>
               </div>
               <div className="pos-catalog-editor-actions">
-                {!offlineMode && section === 'products' && productForm.id && (
+                {section === 'products' && productForm.id && (
                   <button
                     type="button"
                     className="pos-catalog-archive"
@@ -603,7 +601,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                     Retirar de la carta
                   </button>
                 )}
-                {!offlineMode && section !== 'products' && (section === 'categories' ? categoryForm.id : modifierForm.id) && (
+                {section !== 'products' && (section === 'categories' ? categoryForm.id : modifierForm.id) && (
                   <button
                     type="button"
                     className={`pos-catalog-archive ${((section === 'categories' ? categoryForm.is_active : modifierForm.is_active)) ? '' : 'is-restore'}`}
@@ -630,7 +628,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                   <input
                     required
                     maxLength={100}
-                    disabled={offlineMode}
                     value={productForm.name}
                     onChange={event => setProductForm({ ...productForm, name: event.target.value })}
                   />
@@ -640,7 +637,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                     Categoría
                     <select
                       required
-                      disabled={offlineMode}
                       value={productForm.category_id || ''}
                       onChange={event => setProductForm({ ...productForm, category_id: Number(event.target.value) })}
                     >
@@ -656,7 +652,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                     Precio (CLP)
                     <ClpInput
                       required
-                      disabled={offlineMode}
                       value={productForm.price}
                       onValueChange={value => setProductForm({ ...productForm, price: value === '' ? '' : Number(value)})}
                     />
@@ -666,7 +661,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                   Descripción
                   <textarea
                     rows={2}
-                    disabled={offlineMode}
                     value={productForm.description}
                     onChange={event => setProductForm({ ...productForm, description: event.target.value })}
                   />
@@ -675,7 +669,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                   Ingredientes <small>Uno por línea</small>
                   <textarea
                     rows={4}
-                    disabled={offlineMode}
                     value={productForm.ingredients_text}
                     onChange={event => setProductForm({ ...productForm, ingredients_text: event.target.value })}
                   />
@@ -684,7 +677,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                   <label>
                     Precio de referencia (opcional)
                     <ClpInput
-                      disabled={offlineMode}
                       value={productForm.original_price ?? ''}
                       onValueChange={value => setProductForm({ ...productForm, original_price: value === '' ? null : Number(value) })}
                     />
@@ -693,7 +685,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                     Etiqueta promocional
                     <input
                       maxLength={50}
-                      disabled={offlineMode}
                       value={productForm.badge}
                       onChange={event => setProductForm({ ...productForm, badge: event.target.value })}
                     />
@@ -722,7 +713,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                           <input
                             type="file"
                             accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
-                            disabled={offlineMode || saving}
+                            disabled={saving}
                             onChange={event => {
                               const file = event.target.files?.[0];
                               event.currentTarget.value = '';
@@ -740,7 +731,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                           <button
                             className="pos-catalog-image-remove"
                             type="button"
-                            disabled={offlineMode || saving}
+                            disabled={saving}
                             onClick={() => {
                               setSelectedImage(null);
                               setProductForm({ ...productForm, image_url: '' });
@@ -757,7 +748,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                   <label>
                     <input
                       type="checkbox"
-                      disabled={offlineMode}
                       checked={productForm.is_available}
                       onChange={event => setProductForm({ ...productForm, is_available: event.target.checked })}
                     />
@@ -766,7 +756,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                   <label>
                     <input
                       type="checkbox"
-                      disabled={offlineMode}
                       checked={productForm.is_active}
                       onChange={event => setProductForm({ ...productForm, is_active: event.target.checked })}
                     />
@@ -776,7 +765,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                 <button
                   className="pos-catalog-save"
                   type="submit"
-                  disabled={saving || loading || offlineMode || categories.length === 0}
+                  disabled={saving || loading || categories.length === 0}
                 >
                   {saving ? 'Guardando…' : 'Guardar producto'}
                 </button>
@@ -790,7 +779,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                   <input
                     required
                     maxLength={50}
-                    disabled={offlineMode}
                     value={categoryForm.name}
                     onChange={event => setCategoryForm({ ...categoryForm, name: event.target.value })}
                   />
@@ -802,7 +790,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                     type="number"
                     min="0"
                     step="1"
-                    disabled={offlineMode}
                     value={categoryForm.sort_order}
                     onChange={event => setCategoryForm({ ...categoryForm, sort_order: Number(event.target.value) })}
                   />
@@ -811,7 +798,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                   <label>
                     <input
                       type="checkbox"
-                      disabled={offlineMode}
                       checked={categoryForm.is_active}
                       onChange={event => setCategoryForm({ ...categoryForm, is_active: event.target.checked })}
                     />
@@ -821,7 +807,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                 <button
                   className="pos-catalog-save"
                   type="submit"
-                  disabled={saving || loading || offlineMode}
+                  disabled={saving || loading}
                 >
                   {saving ? 'Guardando…' : 'Guardar categoría'}
                 </button>
@@ -837,7 +823,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                     <input
                       required
                       maxLength={50}
-                      disabled={offlineMode}
                       value={modifierForm.name}
                       onChange={event => setModifierForm({ ...modifierForm, name: event.target.value })}
                     />
@@ -846,7 +831,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                     <label>
                       Tipo
                       <select
-                        disabled={offlineMode}
                         value={modifierForm.modifier_type}
                         onChange={event => {
                           const nextType = event.target.value as Modifier['modifier_type'];
@@ -865,7 +849,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                       Precio (CLP)
                       <ClpInput
                         required
-                        disabled={offlineMode || modifierForm.modifier_type === 'EXCLUSION_COCINA'}
+                        disabled={modifierForm.modifier_type === 'EXCLUSION_COCINA'}
                         value={modifierForm.modifier_type === 'EXCLUSION_COCINA' ? 0 : modifierForm.price}
                         onValueChange={value => setModifierForm({
                           ...modifierForm,
@@ -878,7 +862,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                     <label>
                       <input
                         type="checkbox"
-                        disabled={offlineMode}
                         checked={modifierForm.is_available}
                         onChange={event => setModifierForm({ ...modifierForm, is_available: event.target.checked })}
                       />
@@ -887,7 +870,6 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                     <label>
                       <input
                         type="checkbox"
-                        disabled={offlineMode}
                         checked={modifierForm.is_active}
                         onChange={event => setModifierForm({ ...modifierForm, is_active: event.target.checked })}
                       />
@@ -897,7 +879,7 @@ export function PosCatalogManager({ offlineMode, onClose }: { offlineMode: boole
                   <button
                     className="pos-catalog-save"
                     type="submit"
-                    disabled={saving || loading || offlineMode}
+                    disabled={saving || loading}
                   >
                     {saving ? 'Guardando…' : 'Guardar modificador'}
                   </button>
