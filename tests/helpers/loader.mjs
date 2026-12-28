@@ -9,7 +9,7 @@ let viteServer = null;
 export async function getViteServer() {
   if (!viteServer) {
     viteServer = await createServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, watch: null },
       appType: 'custom',
       logLevel: 'silent',
     });
