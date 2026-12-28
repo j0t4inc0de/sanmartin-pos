@@ -294,7 +294,7 @@ export const openDatabase = (): Promise<IDBDatabase> => {
       };
       request.onsuccess = () => {
         const database = request.result;
-        database.onversionchange = () => database.close();
+        database.onversionchange = () => { database.close(); databasePromise = null; };
         resolve(database);
       };
       request.onerror = () => reject(request.error ?? new Error('No se pudo abrir el almacenamiento local.'));
@@ -721,11 +721,23 @@ export const guardarAccesoOfflinePos = async (
   });
 };
 
-export async function cerrarAccesoOfflinePos() {
+export async function logoutPendientePos(): Promise<boolean> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const request = db.transaction(OFFLINE_ACCESS_STORE).objectStore(OFFLINE_ACCESS_STORE).get('logout');
+    request.onsuccess = () => resolve(Boolean(request.result));
+    request.onerror = () => reject(request.error);
+  });
+}
+
+export async function cerrarAccesoOfflinePos(pending = false) {
   const db = await openDatabase();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(OFFLINE_ACCESS_STORE, 'readwrite');
-    tx.objectStore(OFFLINE_ACCESS_STORE).delete('current');
+    const access = tx.objectStore(OFFLINE_ACCESS_STORE);
+    access.delete('current');
+    if (pending) access.put({ key: 'logout' });
+    else access.delete('logout');
     tx.oncomplete = () => resolve();
     tx.onabort = () => reject(tx.error);
   });

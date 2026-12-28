@@ -14,7 +14,7 @@ import { sincronizarOperacionesOffline } from '../services/posOfflineSync';
 import { descargarRespaldoOffline } from '../services/posOfflineBackup';
 import { cambiosCatalogoPendientes } from '../services/posOfflineCatalog';
 import { printPosShiftClose } from '../services/posPrinter';
-import { cerrarAccesoOfflinePos, cargarAccesoOfflinePos, cargarCatalogoPos, cargarTurnoDesdeCachePos, eliminarAnulacionOfflinePos, eliminarEventoTurnoOfflinePos, eliminarVentaOfflineDeColaPos, guardarAccesoOfflinePos, guardarAnulacionOfflinePos, guardarEventoYTurnoEnCacheOfflinePos, guardarTurnoEnCachePos, guardarVentaOfflineEnColaPos, listarAnulacionesOfflinePos, listarEventosTurnoOfflinePos, listarVentasOfflineEnColaPos, marcarErrorAnulacionOfflinePos, marcarErrorEventoTurnoOfflinePos, marcarErrorVentaOfflineEnColaPos, migrarDatosOfflineContingenciaPos, OFFLINE_CONTINGENCY_USER_ID, precargarCatalogoPos, type PosOfflineShiftEvent } from '../services/posLocalStore';
+import { logoutPendientePos, cerrarAccesoOfflinePos, cargarAccesoOfflinePos, cargarCatalogoPos, cargarTurnoDesdeCachePos, eliminarAnulacionOfflinePos, eliminarEventoTurnoOfflinePos, eliminarVentaOfflineDeColaPos, guardarAccesoOfflinePos, guardarAnulacionOfflinePos, guardarEventoYTurnoEnCacheOfflinePos, guardarTurnoEnCachePos, guardarVentaOfflineEnColaPos, listarAnulacionesOfflinePos, listarEventosTurnoOfflinePos, listarVentasOfflineEnColaPos, marcarErrorAnulacionOfflinePos, marcarErrorEventoTurnoOfflinePos, marcarErrorVentaOfflineEnColaPos, migrarDatosOfflineContingenciaPos, OFFLINE_CONTINGENCY_USER_ID, precargarCatalogoPos, type PosOfflineShiftEvent } from '../services/posLocalStore';
 
 const OFFLINE_CONTINGENCY_USERNAME = String(import.meta.env.POS_OFFLINE_ACCOUNT || '').trim();
 async function verificarContingencia(password: string) {
@@ -436,9 +436,28 @@ export const PosPage = () => {
     }
   }, [shift, offlineMode]);
 
+  const completarSalidaPendiente = async () => {
+    if (!await logoutPendientePos()) return;
+    try {
+      await solicitarApi<void>('/api/auth/logout/', { method: 'POST' });
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 403)) throw error;
+      try {
+        await solicitarApi('/api/auth/session/');
+      } catch (sessionError) {
+        if (!(sessionError instanceof ApiError && sessionError.status === 403)) throw sessionError;
+        await cerrarAccesoOfflinePos();
+        return;
+      }
+      throw error;
+    }
+    await cerrarAccesoOfflinePos();
+  };
+
   const handleReconnect = async (silent = false) => {
     if (user?.id === OFFLINE_CONTINGENCY_USER_ID) {
       try {
+        await completarSalidaPendiente();
         const session = await solicitarApi<{ user: PosUser }>('/api/auth/session/');
         await migrarDatosOfflineContingenciaPos(session.user.id);
         await sincronizarOperacionesOffline(session.user.id);
@@ -459,6 +478,9 @@ export const PosPage = () => {
     try {
       await cargarTokenCsrf(true);
       const session = await solicitarApi<{ user: PosUser }>('/api/auth/session/');
+      if (user && user.id !== OFFLINE_CONTINGENCY_USER_ID && session.user.id !== user.id) {
+        throw new Error('La cuenta del servidor cambió. Vuelve a entrar con la cuenta de este turno.');
+      }
       await migrarDatosOfflineContingenciaPos(session.user.id);
       await sincronizarOperacionesOffline(session.user.id);
       await syncPendingOpenEvents(session.user.id);
@@ -495,6 +517,7 @@ export const PosPage = () => {
     event.preventDefault();
     setIsSubmitting(true);
     try {
+      await completarSalidaPendiente();
       const response = await solicitarApi<{ user: PosUser }>('/api/auth/login/', {
         method: 'POST', body: { username: reconnectUsername.trim(), password: reconnectPassword },
       });
@@ -591,6 +614,7 @@ export const PosPage = () => {
     const loadSession = async () => {
       let serverConfirmedCachedShiftClosed = false;
       try {
+        await completarSalidaPendiente();
         // Also migrates older local records by removing credential verifier data.
         const savedOfflineSession = await cargarAccesoOfflinePos().catch(() => null);
         if (savedOfflineSession) setUsername(savedOfflineSession.user.username);
@@ -638,6 +662,7 @@ export const PosPage = () => {
           setOfflineMode(false);
           setErrorMessage(error instanceof Error ? `El turno ya está cerrado en el servidor. La cola local permanece guardada para reintentar: ${error.message}` : 'El turno ya está cerrado en el servidor; las operaciones locales quedan guardadas para reintentar.');
         } else if (error instanceof ApiError && error.status === 403) {
+          await cerrarAccesoOfflinePos().catch(() => undefined);
           setUser(null);
           setShift(null);
         } else {
@@ -673,6 +698,7 @@ export const PosPage = () => {
     let serverConfirmedCachedShiftClosed = false;
 
     try {
+      await completarSalidaPendiente();
       const response = await solicitarApi<{ user: PosUser }>(
         '/api/auth/login/',
         {
@@ -773,13 +799,13 @@ export const PosPage = () => {
       if (user && user.id !== OFFLINE_CONTINGENCY_USER_ID) {
         try { localStorage.setItem('san-martin-pos:last-username', user.username); } catch { /* Pedir usuario al reconectar. */ }
       }
-      await cerrarAccesoOfflinePos();
-      if (!offlineMode) await solicitarApi<void>('/api/auth/logout/', { method: 'POST' });
+      await cerrarAccesoOfflinePos(true);
       setUser(null);
       setOfflineMode(false);
       setShift(null);
       setAnotherShiftOpen(false);
       setPendingShiftEvents([]);
+      if (!offlineMode) await completarSalidaPendiente();
     } catch (error) {
       setErrorMessage(
         error instanceof Error ? error.message : 'No se pudo cerrar la sesión.',
@@ -1417,7 +1443,7 @@ export const PosPage = () => {
                 <button
                   type="button"
                   onClick={handleCloseShift}
-                  disabled={isSubmitting || hasPendingPayment || pendingShiftEvents.some(item => item.event_type === 'CLOSE')}
+                  disabled={isSubmitting || hasPendingPayment || pendingShiftEvents.some(item => item.event_type === 'CLOSE' && item.shift_uuid === shift.uuid)}
                   className="w-full rounded-xl border border-red-500/30 px-4 py-3 font-bold text-red-200 transition hover:bg-red-950/40 disabled:opacity-50 lg:col-span-2"
                 >
                   Cerrar turno
