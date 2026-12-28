@@ -5,10 +5,7 @@ import { CatalogStatus } from './CatalogStatus';
 import { useMenuCatalog } from '../hooks/useMenuCatalog';
 import { formatPriceCLP } from '../utils/businessHours';
 
-const normalizeCategory = (value: string) =>
-  value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLocaleLowerCase('es-CL');
-
-const isPromotionCategory = (value: string) => normalizeCategory(value).startsWith('promo');
+import { selectPromotions } from '../utils/promotions';
 
 interface CombosSectionProps {
   onNavigateToMenu?: () => void;
@@ -18,17 +15,7 @@ interface CombosSectionProps {
 export const CombosSection = ({ onNavigateToMenu }: CombosSectionProps) => {
   const { categories, items, isLoading, hasError, isOfflineFallback, retry } = useMenuCatalog();
 
-  const promotionCategoryId = useMemo(() => {
-    const category = categories.find((item) =>
-      isPromotionCategory(item.id) || isPromotionCategory(item.name)
-    );
-    return category?.id;
-  }, [categories]);
-
-  const promotions = useMemo(
-    () => items.filter((item) => item.category === promotionCategoryId),
-    [items, promotionCategoryId]
-  );
+  const promotions = useMemo(() => selectPromotions(categories, items), [categories, items]);
 
   if (!isLoading && promotions.length === 0) return null;
 

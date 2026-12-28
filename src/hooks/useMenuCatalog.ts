@@ -28,7 +28,7 @@ export interface MenuCatalogState {
 
 export const MENU_STORAGE_KEY = 'sanmartin_menu_catalog_cache';
 
-const processCatalog = (
+export const processCatalog = (
   catalog: CatalogResponse
 ): { categories: MenuCategory[]; items: MenuItem[] } => {
   const categories: MenuCategory[] = [
