@@ -29,6 +29,16 @@ class PosCatalogManagementApiTests(TestCase):
         self.client.force_authenticate(user=self.operator)
         self.category = Category.objects.create(name="Sándwiches", slug="sandwiches")
 
+    def test_offline_create_retries_with_same_key(self):
+        key = "eab49f62-97c3-44d2-a349-62c139445b74"
+        payload = {"name": "Categoría offline", "sort_order": 10, "is_active": True}
+        first = self.client.post("/api/pos/catalog/manage/categories/", payload, format="json", HTTP_IDEMPOTENCY_KEY=key)
+        retry = self.client.post("/api/pos/catalog/manage/categories/", payload, format="json", HTTP_IDEMPOTENCY_KEY=key)
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(retry.status_code, 200)
+        self.assertEqual(first.data["id"], retry.data["id"])
+        self.assertEqual(Category.objects.filter(client_uuid=key).count(), 1)
+
     def test_operator_can_create_product_and_public_menu_reflects_it(self):
         response = self.client.post(
             "/api/pos/catalog/manage/products/",

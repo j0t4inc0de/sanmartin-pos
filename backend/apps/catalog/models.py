@@ -2,6 +2,7 @@ from django.db import models
 
 
 class Category(models.Model):
+    client_uuid = models.UUIDField(null=True, blank=True, unique=True, editable=False)
     name = models.CharField(max_length=50)
     slug = models.SlugField(max_length=50, unique=True)
     sort_order = models.PositiveIntegerField(default=0)
@@ -20,6 +21,7 @@ class Category(models.Model):
 
 
 class Product(models.Model):
+    client_uuid = models.UUIDField(null=True, blank=True, unique=True, editable=False)
     slug = models.SlugField(max_length=100, unique=True)
     category = models.ForeignKey(Category, on_delete=models.PROTECT, related_name="products")
     name = models.CharField(max_length=100)
@@ -51,6 +53,7 @@ class Product(models.Model):
 
 
 class Modifier(models.Model):
+    client_uuid = models.UUIDField(null=True, blank=True, unique=True, editable=False)
     class ModifierType(models.TextChoices):
         EXTRA_PAGO = "EXTRA_PAGO", "Extra con costo"
         EXCLUSION_COCINA = "EXCLUSION_COCINA", "Exclusión para cocina"

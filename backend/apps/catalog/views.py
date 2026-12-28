@@ -1,5 +1,5 @@
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from django.core.files.storage import default_storage
 from django.db.models import QuerySet
@@ -231,7 +231,34 @@ class ManageProductImageUploadView(ManageCatalogPermissionMixin, APIView):
         return Response({"image_url": default_storage.url(stored_path)}, status=201)
 
 
-class ManageCategoryListView(ManageCatalogPermissionMixin, ListCreateAPIView):
+class ClientCreateMixin:
+    def create(self, request, *args, **kwargs):
+        key = request.headers.get("Idempotency-Key")
+        if not key:
+            return super().create(request, *args, **kwargs)
+        try:
+            key = UUID(key)
+        except (ValueError, TypeError):
+            return Response({"detail": "Identificador de operación inválido."}, status=400)
+        model = self.get_queryset().model
+        existing = model.objects.filter(client_uuid=key).first()
+        if existing:
+            return Response(self.get_serializer(existing).data)
+        from django.db import IntegrityError, transaction
+        try:
+            with transaction.atomic():
+                serializer = self.get_serializer(data=request.data)
+                serializer.is_valid(raise_exception=True)
+                serializer.save(client_uuid=key)
+        except IntegrityError:
+            existing = model.objects.filter(client_uuid=key).first()
+            if not existing:
+                raise
+            return Response(self.get_serializer(existing).data)
+        return Response(serializer.data, status=201)
+
+
+class ManageCategoryListView(ClientCreateMixin, ManageCatalogPermissionMixin, ListCreateAPIView):
     serializer_class = ManageCategorySerializer
     queryset = Category.objects.all().order_by("sort_order", "name", "id")
 
@@ -241,7 +268,7 @@ class ManageCategoryDetailView(ManageCatalogPermissionMixin, RetrieveUpdateAPIVi
     queryset = Category.objects.all()
 
 
-class ManageProductListView(ManageCatalogPermissionMixin, ListCreateAPIView):
+class ManageProductListView(ClientCreateMixin, ManageCatalogPermissionMixin, ListCreateAPIView):
     serializer_class = ManageProductSerializer
     queryset = Product.objects.filter(is_deleted=False).select_related("category").order_by("category__sort_order", "category_id", "name", "id")
 
@@ -262,7 +289,7 @@ class ManageProductDetailView(ManageCatalogPermissionMixin, RetrieveUpdateDestro
             instance.save()
 
 
-class ManageModifierListView(ManageCatalogPermissionMixin, ListCreateAPIView):
+class ManageModifierListView(ClientCreateMixin, ManageCatalogPermissionMixin, ListCreateAPIView):
     serializer_class = ManageModifierSerializer
     queryset = Modifier.objects.all().order_by("modifier_type", "name", "id")
 
@@ -273,6 +300,8 @@ class ManageModifierListView(ManageCatalogPermissionMixin, ListCreateAPIView):
         return Response(serializer.data)
 
     def create(self, request, *args, **kwargs):
+        if request.headers.get("Idempotency-Key"):
+            return super().create(request, *args, **kwargs)
         name = request.data.get("name", "").strip()
         if name:
             existing = Modifier.objects.filter(name__iexact=name).first()

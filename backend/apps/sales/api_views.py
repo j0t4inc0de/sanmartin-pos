@@ -831,6 +831,8 @@ class SyncOfflineOrderView(APIView):
                     modifier.pk: modifier
                     for modifier in Modifier.objects.select_for_update().filter(pk__in=modifier_ids)
                 }
+                if len(products) != len({item["product_id"] for item in items}) or len(modifiers) != len(modifier_ids):
+                    return Response({"detail": "Hay productos o modificadores que ya no existen. La venta requiere conciliación."}, status=status.HTTP_409_CONFLICT)
                 review_reasons = []
                 late_for_closed_shift = not shift.is_open
                 if late_for_closed_shift:
